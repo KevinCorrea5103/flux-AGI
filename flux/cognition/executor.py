@@ -1,42 +1,66 @@
-"""Executor — carries out actions by calling REAL tools.
-
-The executor translates LLM decisions into actual tool calls.
-It can also execute multiple tools in sequence autonomously.
-"""
+"""Executor — ACTUALLY calls tools. No fake XML. No narration. Real execution."""
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
 
 
-EXECUTOR_SYSTEM = """You are the execution module of Flux.
-Your ONLY job is to pick the right tool and arguments to execute a step.
+EXECUTOR_SYSTEM = """You are a tool-calling dispatcher. Given a task step, return ONLY a JSON object selecting which tool to call.
 
-RESPOND ONLY WITH JSON. No other text.
+RULES:
+1. Return ONLY valid JSON. No markdown. No XML. No explanation.
+2. Format: {"tool": "name", "args": {"key": "value"}}
+3. For multiple tools: [{"tool": "name1", "args": {...}}, {"tool": "name2", "args": {...}}]
+4. Use REAL values — actual file paths, real code, real URLs. Never placeholders.
+5. If writing code/HTML, put the FULL content in the args, not a summary.
+6. "think" tool for pure reasoning: {"tool": "think", "args": {"thought": "..."}}
+7. ESCAPE all quotes in string values with backslash: \" for quotes inside strings
+8. For multiline content, use \\n for newlines
 
-Format:
-{"tool": "tool_name", "args": {"param": "value"}}
-
-If multiple tools are needed, return an array:
-[{"tool": "tool1", "args": {...}}, {"tool": "tool2", "args": {...}}]
-
-Special tools:
-- "think": for pure reasoning, args: {"thought": "..."}
-- "noop": if step is already done, args: {"reason": "..."}
-
-ALWAYS prefer a real tool over "think" or "noop".
-ALWAYS use actual file paths, URLs, and real values — never placeholders."""
+IMPORTANT: You are writing ACTUAL arguments that will be passed to REAL functions.
+The file_write tool ACTUALLY writes files. The open_file tool ACTUALLY opens them.
+The code_execute tool ACTUALLY runs Python code. Use real, complete values."""
 
 
 class Executor:
-    """Executes plan steps by calling real tools."""
+    """Executes plan steps by calling REAL tools. Shows progress."""
 
     def __init__(self, llm: FluxLLM, tool_registry: Any = None):
         self.llm = llm
         self.tool_registry = tool_registry
+        self.on_action: Any = None  # callback for live progress
+
+    def _notify(self, message: str) -> None:
+        """Notify the CLI of what we're doing."""
+        if self.on_action:
+            self.on_action(message)
+
+    def _sanitize_json_string(self, raw_response: str) -> str:
+        """Attempt to fix common JSON formatting issues."""
+        # Remove any markdown code blocks
+        raw_response = re.sub(r'^```(?:json)?\s*', '', raw_response, flags=re.MULTILINE)
+        raw_response = re.sub(r'\s*```$', '', raw_response, flags=re.MULTILINE)
+        
+        # Fix unescaped quotes inside strings
+        # This is a heuristic approach - find patterns like "key": "value with "quotes" inside"
+        def fix_quotes(match):
+            key = match.group(1)
+            value = match.group(2)
+            # Escape any unescaped quotes inside the value
+            fixed_value = value.replace('\\"', '\x00')  # Temporarily replace already escaped quotes
+            fixed_value = fixed_value.replace('"', '\\"')  # Escape unescaped quotes
+            fixed_value = fixed_value.replace('\x00', '\\"')  # Restore already escaped quotes
+            return f'"{key}": "{fixed_value}"'
+        
+        # Pattern to match JSON string values
+        raw_response = re.sub(r'"([^"]+)"\s*:\s*"([^"]*(?:"[^"]*)*?)"(?=\s*[,}])', fix_quotes, raw_response)
+        
+        return raw_response.strip()
 
     def execute_step(
         self,
@@ -53,79 +77,71 @@ class Executor:
             for t in available_tools
         )
 
-        # Include recent context so LLM knows what files were created, etc.
-        recent_context = ""
-        for thought in working_memory.get_recent_thoughts(5):
-            recent_context += f"- [{thought.action}] → {str(thought.result)[:200]}\n"
+        prompt = f"""Execute this step by calling the appropriate tool(s):
 
-        prompt = (
-            f"Step to execute: {step}\n\n"
-            f"Recent actions:\n{recent_context}\n\n"
-            f"Available tools:\n{tools_desc}\n\n"
-            f"Pick the tool and args. JSON only."
-        )
+Step: {step}
 
+Available tools:
+{tools_desc}
+
+Remember: Return ONLY valid JSON. Escape quotes properly."""
+
+        self._notify(f"🔧 Executing: {step}")
+        
         try:
-            decision = self.llm.extract_json(prompt, system=EXECUTOR_SYSTEM)
-        except Exception as e:
-            return {"success": False, "error": f"Decision failed: {e}", "tool": "error"}
-
-        # Handle array of actions (sequential execution)
-        if isinstance(decision, list):
-            return self._execute_sequence(decision)
-
-        return self._execute_single(decision)
-
-    def execute_direct(self, tool_name: str, **kwargs: Any) -> dict[str, Any]:
-        """Execute a tool directly without LLM decision — for autonomous actions."""
-        if not self.tool_registry:
-            return {"success": False, "error": "No tool registry"}
-        try:
-            result = self.tool_registry.call(tool_name, **kwargs)
-            return {"success": True, "tool": tool_name, "result": result}
-        except Exception as e:
-            return {"success": False, "tool": tool_name, "error": str(e)}
-
-    def _execute_single(self, decision: dict) -> dict[str, Any]:
-        tool_name = decision.get("tool", "think")
-        tool_args = decision.get("args", {})
-
-        if tool_name == "think":
-            return {
-                "success": True,
-                "tool": "think",
-                "result": tool_args.get("thought", ""),
-            }
-        if tool_name == "noop":
-            return {
-                "success": True,
-                "tool": "noop",
-                "result": tool_args.get("reason", "Already done"),
-            }
-
-        if self.tool_registry:
+            response = self.llm.generate(prompt, system=EXECUTOR_SYSTEM)
+            
+            # Sanitize the response
+            sanitized = self._sanitize_json_string(response)
+            
+            # Try to parse the JSON
             try:
-                # Clean args — remove None values
-                clean_args = {k: v for k, v in tool_args.items() if v is not None}
-                result = self.tool_registry.call(tool_name, **clean_args)
-                return {"success": True, "tool": tool_name, "result": result}
-            except Exception as e:
-                return {"success": False, "tool": tool_name, "error": str(e)}
-
-        return {"success": False, "tool": tool_name, "error": "Tool not found"}
-
-    def _execute_sequence(self, actions: list[dict]) -> dict[str, Any]:
-        """Execute a sequence of tool calls."""
-        results = []
-        for action in actions:
-            r = self._execute_single(action)
-            results.append(r)
-            if not r.get("success"):
-                break  # stop on first failure
-
-        all_success = all(r.get("success") for r in results)
-        return {
-            "success": all_success,
-            "tool": "sequence",
-            "result": results,
-        }
+                tool_calls = json.loads(sanitized)
+            except json.JSONDecodeError as e:
+                # If parsing fails, try to extract just the tool call part
+                match = re.search(r'\{[^{}]*"tool"[^{}]*\}', sanitized, re.DOTALL)
+                if match:
+                    tool_calls = json.loads(match.group())
+                else:
+                    # Last resort: create a think action with the error
+                    tool_calls = {
+                        "tool": "think",
+                        "args": {"thought": f"JSON parsing failed: {str(e)}. Original step: {step}"}
+                    }
+            
+            # Ensure it's a list
+            if isinstance(tool_calls, dict):
+                tool_calls = [tool_calls]
+            
+            results = []
+            for call in tool_calls:
+                tool_name = call.get("tool")
+                args = call.get("args", {})
+                
+                if tool_name == "think":
+                    # Special case: thinking doesn't use tool registry
+                    self._notify(f"💭 {args.get('thought', 'Thinking...')}")
+                    results.append({"tool": "think", "result": args.get("thought")})
+                elif self.tool_registry and tool_name:
+                    self._notify(f"🔨 Calling {tool_name}...")
+                    result = self.tool_registry.execute(tool_name, **args)
+                    results.append({"tool": tool_name, "args": args, "result": result})
+                else:
+                    results.append({"error": f"Unknown tool: {tool_name}"})
+            
+            return {
+                "step": step,
+                "tool_calls": tool_calls,
+                "results": results,
+                "success": all("error" not in r for r in results),
+            }
+            
+        except Exception as e:
+            # Robust error recovery
+            self._notify(f"❌ Execution error: {str(e)}")
+            return {
+                "step": step,
+                "tool_calls": [{"tool": "think", "args": {"thought": f"Error during execution: {str(e)}"}}],
+                "results": [{"error": str(e), "traceback": traceback.format_exc()}],
+                "success": False,
+            }

@@ -130,8 +130,10 @@ class EvolutionLoop:
                 self.metrics.failed_modifications = data.get("failed_modifications", 0)
                 self.metrics.capabilities_acquired = data.get("capabilities_acquired", 0)
                 self.metrics.genetic_variants_tested = data.get("genetic_variants_tested", 0)
-                self.metrics.discovered_dimensions = data.get("discovered_dimensions", [])
-                self.metrics.autonomous_goals = data.get("autonomous_goals", [])
+                dd = data.get("discovered_dimensions", [])
+                self.metrics.discovered_dimensions = dd if isinstance(dd, list) else []
+                ag = data.get("autonomous_goals", [])
+                self.metrics.autonomous_goals = ag if isinstance(ag, list) else []
             except Exception:
                 pass
 

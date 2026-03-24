@@ -429,11 +429,18 @@ class FluxCLI:
                     break
                 continue
 
-            # Process through cognitive loop
+            # Process through cognitive loop — show live progress
             self.console.print()
+
+            # Wire up live action display
+            def show_action(msg: str):
+                self.console.print(f"  [dim]{msg}[/]")
+
+            self.agent.executor.on_action = show_action
+
             try:
-                with self.console.status("[flux.thinking]Thinking...") as status:
-                    response = self.agent.think(user_input)
+                self.console.print("[flux.thinking]Pensando...[/]")
+                response = self.agent.think(user_input)
 
                 # Check if evolution happened
                 if response.startswith("[I evolved"):
@@ -466,7 +473,7 @@ def main():
         description="Flux — Self-Evolving Cognitive AGI Architecture"
     )
     parser.add_argument(
-        "--model", default="claude-sonnet-4-20250514",
+        "--model", default="claude-opus-4-20250514",
         help="Claude model to use",
     )
     parser.add_argument(

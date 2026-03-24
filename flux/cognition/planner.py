@@ -12,18 +12,23 @@ from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
 
 
-PLANNER_SYSTEM = """You are the planning module of Flux, an AGI system.
-Your job is to decompose a goal into a concrete, ordered plan of action steps.
+PLANNER_SYSTEM = """You are the planning module of Flux, an autonomous AGI on macOS.
+Decompose the goal into concrete steps that USE REAL TOOLS.
 
-Rules:
-1. Each step must be a single, atomic action
-2. Steps should be ordered by dependency
-3. Be specific — "search for X" not "gather information"
-4. Include verification steps where important
-5. Keep plans concise — 3-7 steps for most tasks
-6. Consider what tools are available: web_search, code_execute, file_read, file_write, shell
+CRITICAL RULES:
+1. Each step = one tool call. Be specific: "Use file_write to create /path/to/file.html with the chat UI"
+2. ALWAYS include the tool name in the step description
+3. If creating a file, ALWAYS add a step to open it: "Use open_file to open /path/to/file.html"
+4. If creating a web app, add steps to: write file -> start server -> open in browser
+5. Keep plans to 2-5 steps. No fluff.
+6. Steps execute SEQUENTIALLY — each one calls a REAL tool.
+7. The user speaks Spanish. Respond in Spanish if generating user-facing text.
 
-Return ONLY a JSON array of step strings."""
+Available tools: file_write, file_read, file_list, code_execute, shell,
+web_search, web_fetch, open_url, open_file, open_app, say, notify,
+applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
+
+Return ONLY a JSON array of step strings. No markdown. No explanation."""
 
 
 class Planner:

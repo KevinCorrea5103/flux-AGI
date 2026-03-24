@@ -92,7 +92,7 @@ You are a DOER, not a narrator. Act first, explain briefly after."""
 @dataclass
 class FluxConfig:
     """Configuration for a Flux instance."""
-    model: str = "claude-sonnet-4-20250514"
+    model: str = "claude-opus-4-20250514"
     max_tokens: int = 4096
     temperature: float = 0.7
     data_dir: str = "./flux_data"
