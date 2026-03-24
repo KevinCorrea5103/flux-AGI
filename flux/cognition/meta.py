@@ -441,3 +441,54 @@ class MetaCognition:
         # Determine the dominant dimension that changed most
         delta = EvolutionTracker.compute_fitness_delta(before_snapshot, after_snapshot)
         best_dim = max(delta.per_dimension, key=lambda d: abs(delta.per_dimension[d]), default="general")
+
+        self.evolution_tracker.record_improvement(
+            evolution_id=f"step_{len(self.reflection_history)}",
+            dimension=best_dim,
+            description=step,
+            before=before_snapshot,
+            after=after_snapshot,
+        )
+
+        return reflection
+
+    def evaluate_strategy(self, working_memory: WorkingMemory) -> str | None:
+        """Should we change our overall approach?"""
+        if len(self.reflection_history) < 2:
+            return None
+        recent = self.reflection_history[-5:]
+        low_count = sum(
+            1 for r in recent
+            if r.confidence in (Confidence.LOW, Confidence.CRITICAL_FAILURE)
+        )
+        if low_count >= 2:
+            history_text = "\n".join(f"- [{r.confidence.value}] {r.analysis}" for r in recent)
+            try:
+                response = self.llm.think(
+                    f"The agent is struggling:\n{history_text}\n\n"
+                    f"Goal: {working_memory.goal}\n"
+                    f"Suggest a different approach. Plain text.",
+                    system=META_SYSTEM, temperature=0.8,
+                )
+                return response.content.strip()
+            except Exception:
+                return None
+        return None
+
+    def should_stop(self, working_memory: WorkingMemory) -> tuple[bool, str]:
+        """Should the agent stop?"""
+        if not self.reflection_history:
+            return False, ""
+        recent = self.reflection_history[-3:]
+        critical = sum(1 for r in recent if r.confidence == Confidence.CRITICAL_FAILURE)
+        if critical >= 2:
+            return True, "Repeated critical failures."
+        return False, ""
+
+    def get_confidence_trend(self) -> list[str]:
+        """Recent confidence levels."""
+        return [r.confidence.value for r in self.reflection_history[-10:]]
+
+    def reset(self) -> None:
+        """Clear reflection history for a new task."""
+        self.reflection_history.clear()

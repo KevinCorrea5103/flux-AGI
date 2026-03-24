@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import traceback
@@ -12,6 +13,9 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
+
+
+logger = logging.getLogger(__name__)
 
 
 EXECUTOR_SYSTEM = """You are a tool-calling dispatcher. Given a task step, return ONLY a JSON object selecting which tool to call.
@@ -50,6 +54,64 @@ Return ONLY valid JSON. No markdown. No explanation outside the JSON."""
 # Exception categories
 TRANSIENT_EXCEPTIONS = (TimeoutError, ConnectionError, OSError, FuturesTimeoutError)
 PERMANENT_EXCEPTIONS = (KeyError, ValueError, TypeError)
+
+# LLM-specific exceptions that should be retried
+# We check by name to avoid hard dependency on specific HTTP libraries
+LLM_RETRYABLE_EXCEPTION_NAMES = frozenset({
+    "RateLimitError",
+    "APITimeoutError",
+    "APIConnectionError",
+    "InternalServerError",
+    "ServiceUnavailableError",
+    "TooManyRequestsError",
+    "Timeout",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "HTTPStatusError",
+})
+
+
+class LLMCallError(Exception):
+    """Raised when all retry attempts for an LLM call have been exhausted."""
+
+    def __init__(self, message: str, attempts: int, last_exception: Optional[BaseException] = None):
+        self.attempts = attempts
+        self.last_exception = last_exception
+        super().__init__(message)
+
+
+def _is_llm_retryable(exc: BaseException) -> bool:
+    """Determine if an LLM exception is retryable (network/timeout/rate-limit).
+    
+    Checks both by isinstance for common types and by class name for
+    library-specific exceptions (e.g., openai.RateLimitError) without
+    requiring a hard import.
+    """
+    # Standard transient exceptions
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError, FuturesTimeoutError)):
+        return True
+
+    # Check by class name to catch library-specific exceptions
+    exc_class_name = type(exc).__name__
+    if exc_class_name in LLM_RETRYABLE_EXCEPTION_NAMES:
+        return True
+
+    # Check the MRO class names (catches subclasses)
+    for cls in type(exc).__mro__:
+        if cls.__name__ in LLM_RETRYABLE_EXCEPTION_NAMES:
+            return True
+
+    # Check for HTTP status codes that indicate transient failures
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code is not None:
+        try:
+            code = int(status_code)
+            if code in (408, 429, 500, 502, 503, 504):
+                return True
+        except (ValueError, TypeError):
+            pass
+
+    return False
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -189,6 +251,11 @@ class Executor:
         self.max_parallel_workers = 4  # max concurrent tool executions
         self.max_verification_retries = 2  # retries after verification failure
         
+        # LLM call retry settings
+        self.llm_max_retries = 3
+        self.llm_initial_backoff = 1.0  # seconds
+        self.llm_backoff_multiplier = 2.0
+        
         # Configurable timeouts per tool type (in seconds)
         self.tool_timeouts: Dict[str, float] = {
             # File operations - usually fast
@@ -234,6 +301,90 @@ class Executor:
         raw_response = re.sub(r'"([^"]+)"\s*:\s*"([^"]*(?:"[^"]*)*?)"(?=\s*[,}])', fix_quotes, raw_response)
         
         return raw_response.strip()
+
+    def _llm_call_with_retry(self, messages: list, purpose: str = "LLM call") -> str:
+        """Execute an LLM call with retry logic for network/timeout/rate-limit errors.
+        
+        Retries up to self.llm_max_retries times with exponential backoff when
+        encountering transient/retryable exceptions (network errors, timeouts,
+        rate limits). Logs each retry attempt. Raises LLMCallError with a clear
+        message after all retries are exhausted.
+        
+        Args:
+            messages: The message list to send to the LLM.
+            purpose: A human-readable description of the call purpose for logging.
+            
+        Returns:
+            The LLM response string.
+            
+        Raises:
+            LLMCallError: After all retry attempts are exhausted for retryable errors.
+            Exception: Immediately for non-retryable errors.
+        """
+        last_exception: Optional[BaseException] = None
+        backoff = self.llm_initial_backoff
+        
+        for attempt in range(1, self.llm_max_retries + 1):
+            try:
+                response = self.llm.chat(messages)
+                return response
+            except Exception as e:
+                last_exception = e
+                exc_type_name = type(e).__name__
+                
+                if not _is_llm_retryable(e):
+                    # Non-retryable error — propagate immediately
+                    logger.error(
+                        "LLM call failed with non-retryable error for '%s' "
+                        "(attempt %d/%d): [%s] %s",
+                        purpose, attempt, self.llm_max_retries, exc_type_name, str(e)
+                    )
+                    self._notify(
+                        f"  [llm-error] Non-retryable error during {purpose}: "
+                        f"[{exc_type_name}] {str(e)[:150]}"
+                    )
+                    raise
+                
+                # Retryable error
+                if attempt < self.llm_max_retries:
+                    logger.warning(
+                        "LLM call attempt %d/%d failed for '%s' with retryable error "
+                        "[%s]: %s. Retrying in %.1fs...",
+                        attempt, self.llm_max_retries, purpose,
+                        exc_type_name, str(e)[:200], backoff
+                    )
+                    self._notify(
+                        f"  [llm-retry] Attempt {attempt}/{self.llm_max_retries} "
+                        f"for {purpose} failed with {exc_type_name}: "
+                        f"{str(e)[:100]}. Retrying in {backoff:.1f}s..."
+                    )
+                    time.sleep(backoff)
+                    backoff *= self.llm_backoff_multiplier
+                else:
+                    # All retries exhausted
+                    logger.error(
+                        "LLM call failed after %d attempts for '%s'. "
+                        "Last error [%s]: %s",
+                        self.llm_max_retries, purpose, exc_type_name, str(e)
+                    )
+                    self._notify(
+                        f"  [llm-exhausted] All {self.llm_max_retries} attempts "
+                        f"failed for {purpose}. Last error: [{exc_type_name}] "
+                        f"{str(e)[:150]}"
+                    )
+                    raise LLMCallError(
+                        f"LLM call for '{purpose}' failed after {self.llm_max_retries} "
+                        f"retry attempts. Last error [{exc_type_name}]: {str(e)}",
+                        attempts=self.llm_max_retries,
+                        last_exception=last_exception,
+                    ) from e
+        
+        # Should not reach here, but safety net
+        raise LLMCallError(
+            f"LLM call for '{purpose}' failed unexpectedly after retry loop.",
+            attempts=self.llm_max_retries,
+            last_exception=last_exception,
+        )
 
     def _execute_with_retry(self, func, *args, **kwargs):
         """Execute a function with exponential backoff retry logic."""
@@ -371,4 +522,29 @@ class Executor:
                     raise err from e
         
         # Should not reach here, but just in case
-        raise ToolExecutionError
+        raise ToolExecutionError(
+            category="transient",
+            exception_type="UnknownError",
+            tool_name=tool_name,
+            message=f"Unexpected exit from retry loop for tool '{tool_name}'",
+            retry_count=self.max_retries,
+            recovery_hint="This should not happen. Please report this as a bug.",
+            sanitized_args=sanitized,
+            original_exception=last_error,
+        )
+
+    def _get_tool_timeout(self, tool_name: str) -> float:
+        """Get the configured timeout for a tool, falling back to default."""
+        return self.tool_timeouts.get(tool_name, self.tool_timeouts.get("_default", 30.0))
+
+    def _execute_with_timeout(self, func: Any, timeout: float, **kwargs) -> Any:
+        """Execute a function with a timeout using a thread pool."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(func, **kwargs)
+            try:
+                return future.result(timeout=timeout)
+            except FuturesTimeoutError:
+                future.cancel()
+                raise TimeoutError(
+                    f"Tool execution timed out after {timeout}s"
+                ) from None

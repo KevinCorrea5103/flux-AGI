@@ -189,11 +189,12 @@ class EvolutionLoop:
             f"Modify this file to implement the improvement.\n\n"
             f"## Improvement\n{plan.get('what_to_change', plan.get('improvement', ''))}\n\n"
             f"## Current File: {target_file}\n```python\n{current_source}\n```\n\n"
-            f"Return ONLY the complete new file content. No JSON, no markdown fences, just Python code."
+            f"Return ONLY the complete new file content. No JSON, no markdown fences, just Python code.\n"
+            f"CRITICAL: You MUST return the ENTIRE file. Do NOT truncate or use '...' or comments like '# rest unchanged'. Every line must be present."
         )
 
         try:
-            code_response = self.llm.think(code_prompt, temperature=0.3)
+            code_response = self.llm.think(code_prompt, temperature=0.3, max_tokens=16384)
             new_code = code_response.content.strip()
             # Strip markdown fences if present
             if new_code.startswith("```"):
@@ -206,6 +207,7 @@ class EvolutionLoop:
 
         if not new_code or len(new_code) < 20:
             return {"success": False, "error": "Empty code generated", "dimension": dim_name}
+
 
         changes = {target_file: new_code}
 

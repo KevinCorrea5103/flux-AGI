@@ -1,90 +1,12 @@
 {
-  "generation": 32,
-  "total_modifications": 31,
-  "successful_modifications": 15,
-  "failed_modifications": 16,
-  "success_rate": "48%",
+  "generation": 36,
+  "total_modifications": 35,
+  "successful_modifications": 16,
+  "failed_modifications": 19,
+  "success_rate": "46%",
   "capabilities_acquired": 1,
   "genetic_variants_tested": 0,
   "discovered_dimensions": 0,
   "autonomous_goals_set": 0,
-  "recent_improvements": [
-    {
-      "generation": 17,
-      "dimension": "robustness",
-      "improvement": "Add timeout and exception handling around LLM calls in MetaCognition to prevent unhandled failures from crashing the agent's self-reflection loop",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/meta.py"
-      ],
-      "timestamp": "2026-03-24T04:53:46.416331"
-    },
-    {
-      "generation": 18,
-      "dimension": "efficiency",
-      "improvement": "Add LRU caching to planner and meta-cognition system prompts to avoid reconstructing identical prompt strings on every call",
-      "impact": "medium",
-      "enables": "",
-      "files": [
-        "flux/cognition/planner.py"
-      ],
-      "timestamp": "2026-03-24T04:55:23.500923"
-    },
-    {
-      "generation": 19,
-      "dimension": "self_evolution",
-      "improvement": "Add evolution history tracking and fitness scoring to enable the evolution engine to evaluate which past improvements actually helped, enabling meta-evolutionary selection pressure",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/meta.py"
-      ],
-      "timestamp": "2026-03-24T04:57:24.976237"
-    },
-    {
-      "generation": 22,
-      "dimension": "intelligence",
-      "improvement": "Add structured chain-of-thought decomposition to the planner by requiring explicit dependency tracking between steps and a verification criterion for each step, enabling higher-quality multi-step reasoning",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/planner.py"
-      ],
-      "timestamp": "2026-03-24T05:02:56.461619"
-    },
-    {
-      "generation": 26,
-      "dimension": "capabilities",
-      "improvement": "Add parallel tool execution support to the executor for independent plan steps, enabling concurrent file reads, web requests, and other non-conflicting operations",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/executor.py"
-      ],
-      "timestamp": "2026-03-24T05:10:27.248775"
-    },
-    {
-      "generation": 29,
-      "dimension": "intelligence",
-      "improvement": "Add iterative self-critique loop to the executor so that after each tool call result, the LLM evaluates whether the output satisfies the step's verification criterion before proceeding, enabling automatic retry or strategy adjustment on failure",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/executor.py"
-      ],
-      "timestamp": "2026-03-24T05:15:56.729876"
-    },
-    {
-      "generation": 30,
-      "dimension": "robustness",
-      "improvement": "Add structured error recovery with exponential backoff and categorized exception handling to the executor so transient failures (network timeouts, rate limits, file locks) are automatically retried with increasing delays while permanent failures (invalid args, missing tools) fail fast with actionable diagnostics",
-      "impact": "high",
-      "enables": "",
-      "files": [
-        "flux/cognition/executor.py"
-      ],
-      "timestamp": "2026-03-24T05:17:58.643732"
-    }
-  ]
+  "recent_improvements": []
 }
