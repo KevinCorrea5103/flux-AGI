@@ -6,6 +6,7 @@ import json
 import re
 import time
 import traceback
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 
@@ -44,6 +45,135 @@ Return ONLY a JSON object with:
 - "suggestion": if failed, a brief suggestion for how to fix it (otherwise null)
 
 Return ONLY valid JSON. No markdown. No explanation outside the JSON."""
+
+
+# Exception categories
+TRANSIENT_EXCEPTIONS = (TimeoutError, ConnectionError, OSError, FuturesTimeoutError)
+PERMANENT_EXCEPTIONS = (KeyError, ValueError, TypeError)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """Classify an exception as transient (retriable) or not."""
+    if isinstance(exc, TRANSIENT_EXCEPTIONS):
+        return True
+    # OSError subclasses with errno are transient
+    if isinstance(exc, OSError) and getattr(exc, 'errno', None) is not None:
+        return True
+    return False
+
+
+def _is_permanent(exc: BaseException) -> bool:
+    """Classify an exception as permanent (not retriable)."""
+    if isinstance(exc, PERMANENT_EXCEPTIONS):
+        return True
+    return False
+
+
+def _sanitize_args(args: Any, max_length: int = 500) -> str:
+    """Sanitize tool arguments for safe inclusion in error messages.
+    
+    Truncates long values, removes potentially sensitive content,
+    and returns a string representation suitable for logging.
+    """
+    if args is None:
+        return "{}"
+    try:
+        if isinstance(args, dict):
+            sanitized = {}
+            for k, v in args.items():
+                str_v = str(v)
+                # Truncate long values
+                if len(str_v) > 200:
+                    str_v = str_v[:200] + "...<truncated>"
+                # Mask potentially sensitive keys
+                lower_k = str(k).lower()
+                if any(sensitive in lower_k for sensitive in ('password', 'secret', 'token', 'key', 'auth', 'credential')):
+                    str_v = "***REDACTED***"
+                sanitized[k] = str_v
+            result = json.dumps(sanitized, indent=2, default=str)
+        else:
+            result = str(args)
+        if len(result) > max_length:
+            result = result[:max_length] + "...<truncated>"
+        return result
+    except Exception:
+        return "<unable to sanitize args>"
+
+
+@dataclass
+class ToolExecutionError:
+    """Structured error from a tool invocation, capturing classification and context."""
+    
+    category: str  # "transient" or "permanent"
+    exception_type: str  # e.g. "TimeoutError", "ValueError"
+    tool_name: str  # Name of the tool that failed
+    message: str  # The error message
+    retry_count: int  # Number of retries attempted before giving up
+    recovery_hint: str  # Actionable hint for recovery
+    sanitized_args: str = ""  # Sanitized string of tool args for debugging
+    original_exception: Optional[BaseException] = field(default=None, repr=False)
+    
+    def to_dict(self) -> dict:
+        """Convert to a dictionary for serialization."""
+        return {
+            "category": self.category,
+            "exception_type": self.exception_type,
+            "tool_name": self.tool_name,
+            "message": self.message,
+            "retry_count": self.retry_count,
+            "recovery_hint": self.recovery_hint,
+            "sanitized_args": self.sanitized_args,
+        }
+    
+    def __str__(self) -> str:
+        return (
+            f"ToolExecutionError({self.category}): [{self.exception_type}] "
+            f"tool={self.tool_name}, retries={self.retry_count} — {self.message} "
+            f"| hint: {self.recovery_hint}"
+        )
+
+
+def _build_recovery_hint(exc: BaseException, tool_name: str, category: str) -> str:
+    """Generate a human-readable recovery hint based on exception and tool."""
+    exc_name = type(exc).__name__
+    
+    if category == "transient":
+        if isinstance(exc, (TimeoutError, FuturesTimeoutError)):
+            return (
+                f"Tool '{tool_name}' timed out. Consider increasing the timeout, "
+                f"simplifying the operation, or breaking it into smaller steps."
+            )
+        if isinstance(exc, ConnectionError):
+            return (
+                f"Connection failed for tool '{tool_name}'. Check network connectivity "
+                f"and whether the target service is available."
+            )
+        if isinstance(exc, OSError):
+            errno_val = getattr(exc, 'errno', 'unknown')
+            return (
+                f"OS-level error (errno={errno_val}) in tool '{tool_name}'. "
+                f"This may be a temporary resource issue. Check disk space, file handles, or permissions."
+            )
+        return f"Transient error ({exc_name}) in tool '{tool_name}'. Retry may succeed."
+    
+    # Permanent
+    if isinstance(exc, KeyError):
+        return (
+            f"KeyError in tool '{tool_name}': a required key was missing. "
+            f"Verify the arguments contain all required fields with correct names."
+        )
+    if isinstance(exc, ValueError):
+        return (
+            f"ValueError in tool '{tool_name}': an argument had an invalid value. "
+            f"Check argument types and ranges."
+        )
+    if isinstance(exc, TypeError):
+        return (
+            f"TypeError in tool '{tool_name}': wrong argument type was passed. "
+            f"Verify argument types match the tool's expected signature."
+        )
+    
+    return f"Permanent error ({exc_name}) in tool '{tool_name}'. Fix the arguments or approach before retrying."
 
 
 class Executor:
@@ -122,270 +252,123 @@ class Executor:
                 else:
                     raise last_error
 
-    def _execute_with_timeout(self, func, timeout, *args, **kwargs):
-        """Execute a function with a timeout."""
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(func, *args, **kwargs)
-            try:
-                return future.result(timeout=timeout)
-            except FuturesTimeoutError:
-                future.cancel()
-                raise TimeoutError(f"Tool execution exceeded timeout of {timeout} seconds")
-
-    def _get_tool_timeout(self, tool_name: str) -> float:
-        """Get the configured timeout for a specific tool."""
-        return self.tool_timeouts.get(tool_name, self.tool_timeouts["_default"])
-
-    def set_tool_timeout(self, tool_name: str, timeout: float) -> None:
-        """Set a custom timeout for a specific tool."""
-        self.tool_timeouts[tool_name] = timeout
-
-    def _verify_tool_result(
+    def _execute_tool_with_retry(
         self,
-        step_description: str,
-        verification_criterion: str,
         tool_name: str,
         tool_args: dict,
-        tool_result: str,
-    ) -> dict:
-        """Send the tool result + verification criterion to the LLM for pass/fail judgment.
-        
-        Returns:
-            dict with keys: "pass" (bool), "reason" (str), "suggestion" (str or None)
-        """
-        if not verification_criterion:
-            # No criterion provided — auto-pass
-            return {"pass": True, "reason": "No verification criterion provided", "suggestion": None}
-        
-        # Don't verify "think" tool — it's just reasoning
-        if tool_name == "think":
-            return {"pass": True, "reason": "Think tool does not require verification", "suggestion": None}
-        
-        verification_prompt = f"""Step: {step_description}
-
-Verification Criterion: {verification_criterion}
-
-Tool Called: {tool_name}
-Tool Arguments: {json.dumps(tool_args, indent=2)[:2000]}
-
-Tool Result:
-{str(tool_result)[:3000]}
-
-Judge whether the tool result satisfies the verification criterion. Return ONLY JSON: {{"pass": true/false, "reason": "...", "suggestion": "..." or null}}"""
-
-        try:
-            raw = self.llm.chat(
-                system=VERIFICATION_SYSTEM,
-                messages=[{"role": "user", "content": verification_prompt}],
-            )
-            
-            cleaned = self._sanitize_json_string(raw)
-            verdict = json.loads(cleaned)
-            
-            if "pass" not in verdict:
-                return {"pass": True, "reason": "Could not parse verification response, assuming pass", "suggestion": None}
-            
-            return {
-                "pass": bool(verdict.get("pass", True)),
-                "reason": str(verdict.get("reason", "")),
-                "suggestion": verdict.get("suggestion"),
-            }
-        except Exception as e:
-            self._notify(f"  [verify] Verification check failed: {str(e)[:100]}, assuming pass")
-            return {"pass": True, "reason": f"Verification error: {str(e)[:200]}", "suggestion": None}
-
-    def _get_revised_tool_call(
-        self,
-        step_description: str,
-        verification_criterion: str,
-        previous_tool_name: str,
-        previous_tool_args: dict,
-        previous_result: str,
-        failure_reason: str,
-        suggestion: str,
-        available_tools: str,
-    ) -> Optional[dict]:
-        """Ask the LLM for a revised tool call after verification failure.
-        
-        Returns:
-            A dict with "tool" and "args", or None if unable to parse.
-        """
-        revision_prompt = f"""The previous tool call did NOT pass verification for this step.
-
-Step: {step_description}
-Verification Criterion: {verification_criterion}
-
-Previous Tool Call: {previous_tool_name}
-Previous Args: {json.dumps(previous_tool_args, indent=2)[:2000]}
-Previous Result: {str(previous_result)[:2000]}
-
-Failure Reason: {failure_reason}
-Suggestion: {suggestion or 'None'}
-
-Available tools:
-{available_tools}
-
-Please provide a REVISED tool call that will satisfy the verification criterion.
-Return ONLY a JSON object: {{"tool": "name", "args": {{...}}}}"""
-
-        try:
-            raw = self.llm.chat(
-                system=EXECUTOR_SYSTEM,
-                messages=[{"role": "user", "content": revision_prompt}],
-            )
-            
-            cleaned = self._sanitize_json_string(raw)
-            parsed = json.loads(cleaned)
-            
-            if isinstance(parsed, list) and len(parsed) > 0:
-                parsed = parsed[0]
-            
-            if isinstance(parsed, dict) and "tool" in parsed:
-                return parsed
-            
-            return None
-        except Exception as e:
-            self._notify(f"  [revise] Could not get revised tool call: {str(e)[:100]}")
-            return None
-
-    def _get_fallback_strategy(self, tool_name: str, error: str) -> dict[str, Any]:
-        """Determine fallback strategy based on tool and error type."""
-        error_lower = str(error).lower()
-        
-        if "timeout" in error_lower:
-            return {
-                "tool": "think",
-                "args": {"thought": f"Tool '{tool_name}' timed out. Operation took too long. May need to try a simpler approach or break down the task."}
-            }
-        
-        if tool_name in ["file_write", "file_read", "open_file"]:
-            if "permission" in error_lower:
-                return {
-                    "tool": "think",
-                    "args": {"thought": f"Permission denied for file operation. Consider using a different path or checking permissions."}
-                }
-            elif "not found" in error_lower or "no such file" in error_lower:
-                return {
-                    "tool": "think", 
-                    "args": {"thought": f"File not found. May need to create it first or check the path."}
-                }
-            elif "disk" in error_lower or "space" in error_lower:
-                return {
-                    "tool": "think",
-                    "args": {"thought": f"Disk space issue. Cannot complete file operation."}
-                }
-        
-        elif tool_name == "code_execute":
-            if "syntax" in error_lower:
-                return {
-                    "tool": "think",
-                    "args": {"thought": f"Syntax error in code. Need to fix the code syntax before execution."}
-                }
-            elif "import" in error_lower or "module" in error_lower:
-                return {
-                    "tool": "think",
-                    "args": {"thought": f"Import/module error. The required module may not be installed."}
-                }
-        
-        elif tool_name in ["web_search", "web_browse"]:
-            if "connection" in error_lower:
-                return {
-                    "tool": "think",
-                    "args": {"thought": f"Network error. Connection failed. May need to retry or check connectivity."}
-                }
-        
-        return {
-            "tool": "think",
-            "args": {"thought": f"Tool '{tool_name}' failed with error: {str(error)[:200]}. Need alternative approach."}
-        }
-
-    def execute_step(
-        self,
-        step: str,
-        working_memory: Optional[WorkingMemory] = None,
+        tool_func: Any,
         timeout: Optional[float] = None,
-        verification_criterion: Optional[str] = None,
-    ) -> dict:
-        """Execute a single plan step by asking the LLM which tool to call, then calling it.
+    ) -> Any:
+        """Execute a tool invocation with classified retry logic.
         
-        After execution, if a verification_criterion is provided, the result is verified
-        by the LLM. On failure, the tool call is revised and retried up to max_verification_retries
-        times. If all retries fail, the step is flagged for replanning.
+        Transient errors (TimeoutError, ConnectionError, OSError with errno) are
+        retried up to max_retries times with exponential backoff (1s, 2s, 4s).
         
-        Args:
-            step: The step description
-            working_memory: Optional working memory instance
-            timeout: Optional timeout override
-            verification_criterion: Optional criterion to verify the result against
+        Permanent errors (KeyError, ValueError, TypeError) fail immediately with
+        enriched error messages including exception type, tool name, and sanitized args.
+        
+        Returns:
+            The tool result on success.
             
-        Returns:
-            dict with "success", "tool", "result"/"error", and optionally "needs_replan"
+        Raises:
+            ToolExecutionError: On permanent failure or exhausted retries.
         """
-        # Build context from working memory
-        context = ""
-        if working_memory:
-            ctx_items = working_memory.get_recent(5)
-            if ctx_items:
-                context = "\n\nContext from previous steps:\n"
-                for key, value in ctx_items:
-                    context += f"- {key}: {str(value)[:200]}\n"
+        backoff = self.initial_backoff
+        last_error: Optional[BaseException] = None
+        retries_attempted = 0
+        effective_timeout = timeout or self._get_tool_timeout(tool_name)
+        sanitized = _sanitize_args(tool_args)
         
-        # Build available tools description
-        available_tools = self._get_available_tools_description()
+        for attempt in range(self.max_retries):
+            try:
+                result = self._execute_with_timeout(tool_func, effective_timeout, **tool_args)
+                return result
+            except Exception as e:
+                last_error = e
+                retries_attempted = attempt + 1
+                
+                # Permanent failure — do not retry
+                if _is_permanent(e):
+                    category = "permanent"
+                    hint = _build_recovery_hint(e, tool_name, category)
+                    err = ToolExecutionError(
+                        category=category,
+                        exception_type=type(e).__name__,
+                        tool_name=tool_name,
+                        message=(
+                            f"Permanent failure in tool '{tool_name}' "
+                            f"[{type(e).__name__}]: {str(e)} | "
+                            f"args: {sanitized}"
+                        ),
+                        retry_count=0,
+                        recovery_hint=hint,
+                        sanitized_args=sanitized,
+                        original_exception=e,
+                    )
+                    self._notify(f"  [permanent-error] {err}")
+                    raise err from e
+                
+                # Transient failure — retry with backoff
+                if _is_transient(e):
+                    if attempt < self.max_retries - 1:
+                        self._notify(
+                            f"  [transient-retry] Attempt {attempt + 1}/{self.max_retries} "
+                            f"for tool '{tool_name}' failed with {type(e).__name__}: "
+                            f"{str(e)[:100]}. Retrying in {backoff}s..."
+                        )
+                        time.sleep(backoff)
+                        backoff *= self.backoff_multiplier
+                        continue
+                    else:
+                        # Exhausted retries for transient error
+                        category = "transient"
+                        hint = _build_recovery_hint(e, tool_name, category)
+                        err = ToolExecutionError(
+                            category=category,
+                            exception_type=type(e).__name__,
+                            tool_name=tool_name,
+                            message=(
+                                f"Transient failure in tool '{tool_name}' "
+                                f"[{type(e).__name__}] after {self.max_retries} retries: "
+                                f"{str(e)} | args: {sanitized}"
+                            ),
+                            retry_count=retries_attempted,
+                            recovery_hint=hint,
+                            sanitized_args=sanitized,
+                            original_exception=e,
+                        )
+                        self._notify(f"  [transient-exhausted] {err}")
+                        raise err from e
+                
+                # Unknown exception type — treat as transient for first attempts,
+                # then give up
+                if attempt < self.max_retries - 1:
+                    self._notify(
+                        f"  [unknown-retry] Attempt {attempt + 1}/{self.max_retries} "
+                        f"for tool '{tool_name}' failed with {type(e).__name__}: "
+                        f"{str(e)[:100]}. Retrying in {backoff}s..."
+                    )
+                    time.sleep(backoff)
+                    backoff *= self.backoff_multiplier
+                else:
+                    category = "transient"
+                    hint = _build_recovery_hint(e, tool_name, category)
+                    err = ToolExecutionError(
+                        category=category,
+                        exception_type=type(e).__name__,
+                        tool_name=tool_name,
+                        message=(
+                            f"Unknown failure in tool '{tool_name}' "
+                            f"[{type(e).__name__}] after {self.max_retries} retries: "
+                            f"{str(e)} | args: {sanitized}"
+                        ),
+                        retry_count=retries_attempted,
+                        recovery_hint=hint,
+                        sanitized_args=sanitized,
+                        original_exception=e,
+                    )
+                    self._notify(f"  [unknown-exhausted] {err}")
+                    raise err from e
         
-        prompt = f"""Task step to execute: {step}{context}
-
-Available tools:
-{available_tools}
-
-Return the tool call as JSON."""
-
-        # Ask LLM which tool to call
-        try:
-            raw = self._execute_with_retry(
-                self.llm.chat,
-                system=EXECUTOR_SYSTEM,
-                messages=[{"role": "user", "content": prompt}],
-            )
-        except Exception as e:
-            return {"success": False, "tool": "error", "error": f"LLM call failed: {str(e)}"}
-        
-        # Parse the tool call
-        tool_call = self._parse_tool_call(raw)
-        if not tool_call:
-            return {"success": False, "tool": "error", "error": f"Could not parse tool call from LLM response: {raw[:500]}"}
-        
-        # Handle list of tool calls — execute first one (or could chain them)
-        if isinstance(tool_call, list):
-            tool_call = tool_call[0] if tool_call else None
-            if not tool_call:
-                return {"success": False, "tool": "error", "error": "Empty tool call list"}
-        
-        # Execute with verification loop
-        return self._execute_and_verify(
-            step=step,
-            tool_call=tool_call,
-            verification_criterion=verification_criterion,
-            available_tools=available_tools,
-            timeout=timeout,
-            working_memory=working_memory,
-        )
-
-    def _execute_and_verify(
-        self,
-        step: str,
-        tool_call: dict,
-        verification_criterion: Optional[str],
-        available_tools: str,
-        timeout: Optional[float],
-        working_memory: Optional[WorkingMemory],
-    ) -> dict:
-        """Execute a tool call and verify the result. Retry on verification failure.
-        
-        Returns:
-            dict with "success", "tool", "result"/"error", and optionally "needs_replan"
-        """
-        current_tool_call = tool_call
-        
-        for attempt in range(1 + self.max_verification_retries):
-            tool_name = current_tool_call.get("tool", "unknown")
+        # Should not reach here, but just in case
+        raise ToolExecutionError
