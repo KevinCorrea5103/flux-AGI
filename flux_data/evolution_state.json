@@ -1,9 +1,9 @@
 {
-  "generation": 21,
-  "total_modifications": 20,
-  "successful_modifications": 11,
-  "failed_modifications": 9,
-  "success_rate": "55%",
+  "generation": 25,
+  "total_modifications": 24,
+  "successful_modifications": 12,
+  "failed_modifications": 12,
+  "success_rate": "50%",
   "capabilities_acquired": 1,
   "genetic_variants_tested": 0,
   "discovered_dimensions": 0,
@@ -41,6 +41,17 @@
         "flux/cognition/meta.py"
       ],
       "timestamp": "2026-03-24T04:57:24.976237"
+    },
+    {
+      "generation": 22,
+      "dimension": "intelligence",
+      "improvement": "Add structured chain-of-thought decomposition to the planner by requiring explicit dependency tracking between steps and a verification criterion for each step, enabling higher-quality multi-step reasoning",
+      "impact": "high",
+      "enables": "",
+      "files": [
+        "flux/cognition/planner.py"
+      ],
+      "timestamp": "2026-03-24T05:02:56.461619"
     }
   ]
 }

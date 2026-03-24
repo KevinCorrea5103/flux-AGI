@@ -6,8 +6,8 @@ import json
 import re
 import time
 import traceback
-from typing import Any, Dict, Optional
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
@@ -40,6 +40,7 @@ class Executor:
         self.max_retries = 3
         self.initial_backoff = 1.0  # seconds
         self.backoff_multiplier = 2.0
+        self.max_parallel_workers = 4  # max concurrent tool executions
         
         # Configurable timeouts per tool type (in seconds)
         self.tool_timeouts: Dict[str, float] = {
@@ -187,152 +188,183 @@ class Executor:
             "args": {"thought": f"Tool '{tool_name}' failed with error: {str(error)[:200]}. Need alternative approach."}
         }
 
-    def execute_step(
+    def execute_parallel(
         self,
-        step: str,
-        working_memory: WorkingMemory,
+        tool_calls: List[dict],
         timeout: Optional[float] = None
-    ) -> dict[str, Any]:
-        """Execute a single plan step — calls REAL tools.
+    ) -> List[dict]:
+        """Execute a batch of independent tool calls concurrently.
+        
+        Takes a list of tool call dicts, each with:
+          - "step": str — the step description
+          - "step_index": int (optional) — original index for ordering
+          - "working_memory": WorkingMemory instance
+          - "timeout": float (optional) — per-call timeout override
+        
+        Returns a list of result dicts in the same order as input, each with:
+          - "step": str — the original step description
+          - "step_index": int — the original index (if provided)
+          - "success": bool
+          - "tool": str — the tool that was called
+          - "result": str (on success)
+          - "error": str (on failure)
         
         Args:
-            step: The step to execute
-            working_memory: Working memory instance
-            timeout: Override timeout for all tools in this step (optional)
-            
-        Raises:
-            TimeoutError: If tool execution exceeds the timeout limit
-        """
-        available_tools = []
-        if self.tool_registry:
-            available_tools = self.tool_registry.list_tools()
-
-        tools_desc = "\n".join(
-            f"- {t['name']}({', '.join(t.get('parameters', {}).keys())}): {t['description']}"
-            for t in available_tools
-        )
-
-        prompt = f"""Execute this step by calling the appropriate tool(s):
-
-Step: {step}
-
-Available tools:
-{tools_desc}
-
-Remember: Return ONLY valid JSON. Escape quotes properly."""
-
-        self._notify(f"🔧 Executing: {step}")
+            tool_calls: List of tool call specifications
+            timeout: Global timeout override for all calls (optional)
         
-        try:
-            # Get LLM response with retry
-            llm_response = self._execute_with_retry(
-                self.llm.think, 
-                prompt, 
-                system=EXECUTOR_SYSTEM, 
-                temperature=0.2
-            )
-            response = llm_response.content
-            
-            # Sanitize the response
-            sanitized = self._sanitize_json_string(response)
-            
-            # Try to parse the JSON
+        Returns:
+            List of result dicts in the same order as input
+        """
+        if not tool_calls:
+            return []
+        
+        # For a single call, just execute directly (no overhead of thread pool)
+        if len(tool_calls) == 1:
+            call = tool_calls[0]
+            step = call.get("step", "")
+            wm = call.get("working_memory")
+            call_timeout = timeout or call.get("timeout")
+            result = self.execute_step(step, wm, timeout=call_timeout)
+            result["step"] = step
+            result["step_index"] = call.get("step_index", 0)
+            return [result]
+        
+        num_workers = min(len(tool_calls), self.max_parallel_workers)
+        self._notify(f"⚡ Executing {len(tool_calls)} steps in parallel (workers: {num_workers})")
+        
+        results: List[Optional[dict]] = [None] * len(tool_calls)
+        
+        def _run_single(index: int, call: dict) -> tuple:
+            """Run a single tool call and return (index, result)."""
+            step = call.get("step", "")
+            wm = call.get("working_memory")
+            call_timeout = timeout or call.get("timeout")
             try:
-                tool_calls = json.loads(sanitized)
-            except json.JSONDecodeError as e:
-                # If parsing fails, try to extract just the tool call part
-                match = re.search(r'\{[^{}]*"tool"[^{}]*\}', sanitized, re.DOTALL)
-                if match:
-                    tool_calls = json.loads(match.group())
-                else:
-                    # Last resort: create a think action with the error
-                    tool_calls = {
-                        "tool": "think",
-                        "args": {"thought": f"JSON parsing failed: {str(e)}. Original step: {step}"}
+                result = self.execute_step(step, wm, timeout=call_timeout)
+            except Exception as e:
+                result = {"success": False, "tool": "error", "error": str(e)}
+            result["step"] = step
+            result["step_index"] = call.get("step_index", index)
+            return (index, result)
+        
+        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+            futures = {
+                pool.submit(_run_single, i, call): i
+                for i, call in enumerate(tool_calls)
+            }
+            
+            for future in as_completed(futures):
+                original_index = futures[future]
+                try:
+                    idx, result = future.result()
+                    results[idx] = result
+                except Exception as e:
+                    call = tool_calls[original_index]
+                    results[original_index] = {
+                        "success": False,
+                        "tool": "error",
+                        "error": str(e),
+                        "step": call.get("step", ""),
+                        "step_index": call.get("step_index", original_index),
                     }
+        
+        # Ensure no None entries (defensive)
+        for i, r in enumerate(results):
+            if r is None:
+                results[i] = {
+                    "success": False,
+                    "tool": "error",
+                    "error": "Unknown error: no result collected",
+                    "step": tool_calls[i].get("step", ""),
+                    "step_index": tool_calls[i].get("step_index", i),
+                }
+        
+        self._notify(f"⚡ Parallel batch complete: {sum(1 for r in results if r.get('success'))} succeeded, "
+                      f"{sum(1 for r in results if not r.get('success'))} failed")
+        
+        return results
+
+    def execute_plan(
+        self,
+        steps: List[dict | str],
+        working_memory: WorkingMemory,
+        timeout: Optional[float] = None
+    ) -> List[dict]:
+        """Execute a full plan, automatically parallelizing independent steps.
+        
+        Steps can be either:
+          - Simple strings (executed sequentially)
+          - Dicts with keys: "step" (str), "depends_on" (list[int], optional), "id" (int, optional)
+        
+        Steps with no unresolved dependencies are batched and run in parallel.
+        
+        Args:
+            steps: List of plan steps (strings or dicts with dependency info)
+            working_memory: Working memory instance
+            timeout: Global timeout override
             
-            # Ensure it's a list
-            if isinstance(tool_calls, dict):
-                tool_calls = [tool_calls]
+        Returns:
+            List of result dicts, one per step, in order
+        """
+        if not steps:
+            return []
+        
+        # Normalize steps to a uniform format
+        normalized: List[dict] = []
+        for i, step in enumerate(steps):
+            if isinstance(step, str):
+                normalized.append({
+                    "id": i,
+                    "step": step,
+                    "depends_on": [i - 1] if i > 0 else [],  # sequential by default
+                })
+            elif isinstance(step, dict):
+                normalized.append({
+                    "id": step.get("id", i),
+                    "step": step.get("step", str(step)),
+                    "depends_on": step.get("depends_on", [i - 1] if i > 0 else []),
+                })
+            else:
+                normalized.append({
+                    "id": i,
+                    "step": str(step),
+                    "depends_on": [i - 1] if i > 0 else [],
+                })
+        
+        all_results: Dict[int, dict] = {}
+        completed_ids: set = set()
+        remaining_ids: set = {s["id"] for s in normalized}
+        step_map: Dict[int, dict] = {s["id"]: s for s in normalized}
+        
+        iteration = 0
+        max_iterations = len(normalized) + 5  # safety guard
+        
+        while remaining_ids and iteration < max_iterations:
+            iteration += 1
             
-            # Execute each tool call
-            all_results = []
-            last_tool = "think"
-            last_result = ""
-            for call in tool_calls:
-                tool_name = call.get("tool", "think")
-                args = call.get("args", {})
-                last_tool = tool_name
-                
-                # Get timeout for this specific tool
-                tool_timeout = timeout if timeout is not None else self._get_tool_timeout(tool_name)
-
-                if tool_name == "think":
-                    thought = args.get("thought", "")
-                    self._notify(f"  [think] {thought[:120]}")
-                    last_result = thought
-                    all_results.append(thought)
-                elif self.tool_registry and tool_name:
-                    args_preview = ", ".join(f"{k}={repr(v)[:50]}" for k, v in args.items())
-                    self._notify(f"  [exec] {tool_name}({args_preview}) [timeout: {tool_timeout}s]")
-                    try:
-                        clean_args = {k: v for k, v in args.items() if v is not None}
-                        # Execute tool with retry logic and timeout
-                        result = self._execute_with_timeout(
-                            lambda: self._execute_with_retry(
-                                self.tool_registry.call,
-                                tool_name,
-                                **clean_args
-                            ),
-                            tool_timeout
-                        )
-                        self._notify(f"    -> {str(result)[:150]}")
-                        last_result = result
-                        all_results.append(str(result))
-                    except TimeoutError as timeout_err:
-                        self._notify(f"    -> TIMEOUT: {timeout_err}")
-                        # Try fallback strategy for timeout
-                        fallback = self._get_fallback_strategy(tool_name, str(timeout_err))
-                        self._notify(f"  [fallback] {fallback['tool']}: {fallback['args'].get('thought', '')[:100]}")
-                        
-                        # Execute fallback
-                        if fallback["tool"] == "think":
-                            all_results.append(fallback["args"]["thought"])
-                        else:
-                            # Don't retry with timeout for fallback
-                            return {"success": False, "tool": tool_name, "error": str(timeout_err)}
-                    except Exception as tool_err:
-                        self._notify(f"    -> ERROR: {tool_err}")
-                        # Try fallback strategy
-                        fallback = self._get_fallback_strategy(tool_name, tool_err)
-                        self._notify(f"  [fallback] {fallback['tool']}: {fallback['args'].get('thought', '')[:100]}")
-                        
-                        # Execute fallback
-                        if fallback["tool"] == "think":
-                            all_results.append(fallback["args"]["thought"])
-                        else:
-                            # Try to execute the fallback tool
-                            try:
-                                fallback_result = self.tool_registry.call(
-                                    fallback["tool"],
-                                    **fallback["args"]
-                                )
-                                all_results.append(str(fallback_result))
-                            except Exception:
-                                # If fallback also fails, record the original error
-                                return {"success": False, "tool": tool_name, "error": str(tool_err)}
-                else:
-                    return {"success": False, "tool": tool_name, "error": f"Unknown tool: {tool_name}"}
-
-            combined = "; ".join(str(r)[:200] for r in all_results)
-            return {"success": True, "tool": last_tool, "result": combined}
-
-        except Exception as e:
-            self._notify(f"  [error] {e}")
-            # Try a final fallback to think tool
-            try:
-                fallback_thought = f"Execution failed completely: {str(e)[:200]}. Need to reconsider approach."
-                self._notify(f"  [final-fallback] {fallback_thought[:100]}")
-                return {"success": True, "tool": "think", "result": fallback_thought}
-            except Exception:
-                return {"success": False, "tool": "error", "error": str(e)}
+            # Find all steps whose dependencies are fully resolved
+            ready = []
+            for sid in list(remaining_ids):
+                s = step_map[sid]
+                deps = s.get("depends_on", [])
+                # A step is ready if all its dependencies are completed
+                if all(d in completed_ids for d in deps):
+                    ready.append(s)
+            
+            if not ready:
+                # No steps are ready but some remain — likely a dependency cycle or
+                # references to non-existent step IDs. Force-execute remaining sequentially.
+                self._notify("⚠️  Dependency deadlock detected, executing remaining steps sequentially")
+                for sid in sorted(remaining_ids):
+                    s = step_map[sid]
+                    result = self.execute_step(s["step"], working_memory, timeout=timeout)
+                    result["step"] = s["step"]
+                    result["step_index"] = s["id"]
+                    all_results[s["id"]] = result
+                    completed_ids.add(s["id"])
+                    remaining_ids.discard(s["id"])
+                    # Store result in working memory
+                    if result.get("success") and result.get("result"):
+                        working_memory.add(f"step_{s['id']}_result", str(result["result"])[:500])
+                break
