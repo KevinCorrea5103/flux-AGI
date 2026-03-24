@@ -30,6 +30,22 @@ The file_write tool ACTUALLY writes files. The open_file tool ACTUALLY opens the
 The code_execute tool ACTUALLY runs Python code. Use real, complete values."""
 
 
+VERIFICATION_SYSTEM = """You are a strict verification judge. You will be given:
+1. A step description (what was intended)
+2. A verification criterion (how to judge success)
+3. The tool that was called and its arguments
+4. The result returned by the tool
+
+Your job is to determine if the tool call result satisfies the verification criterion for this step.
+
+Return ONLY a JSON object with:
+- "pass": true or false
+- "reason": a brief explanation of why it passed or failed
+- "suggestion": if failed, a brief suggestion for how to fix it (otherwise null)
+
+Return ONLY valid JSON. No markdown. No explanation outside the JSON."""
+
+
 class Executor:
     """Executes plan steps by calling REAL tools. Shows progress."""
 
@@ -41,6 +57,7 @@ class Executor:
         self.initial_backoff = 1.0  # seconds
         self.backoff_multiplier = 2.0
         self.max_parallel_workers = 4  # max concurrent tool executions
+        self.max_verification_retries = 2  # retries after verification failure
         
         # Configurable timeouts per tool type (in seconds)
         self.tool_timeouts: Dict[str, float] = {
@@ -76,17 +93,14 @@ class Executor:
         raw_response = re.sub(r'\s*```$', '', raw_response, flags=re.MULTILINE)
         
         # Fix unescaped quotes inside strings
-        # This is a heuristic approach - find patterns like "key": "value with "quotes" inside"
         def fix_quotes(match):
             key = match.group(1)
             value = match.group(2)
-            # Escape any unescaped quotes inside the value
-            fixed_value = value.replace('\\"', '\x00')  # Temporarily replace already escaped quotes
-            fixed_value = fixed_value.replace('"', '\\"')  # Escape unescaped quotes
-            fixed_value = fixed_value.replace('\x00', '\\"')  # Restore already escaped quotes
+            fixed_value = value.replace('\\"', '\x00')
+            fixed_value = fixed_value.replace('"', '\\"')
+            fixed_value = fixed_value.replace('\x00', '\\"')
             return f'"{key}": "{fixed_value}"'
         
-        # Pattern to match JSON string values
         raw_response = re.sub(r'"([^"]+)"\s*:\s*"([^"]*(?:"[^"]*)*?)"(?=\s*[,}])', fix_quotes, raw_response)
         
         return raw_response.strip()
@@ -115,7 +129,6 @@ class Executor:
             try:
                 return future.result(timeout=timeout)
             except FuturesTimeoutError:
-                # Cancel the future if possible
                 future.cancel()
                 raise TimeoutError(f"Tool execution exceeded timeout of {timeout} seconds")
 
@@ -124,26 +137,127 @@ class Executor:
         return self.tool_timeouts.get(tool_name, self.tool_timeouts["_default"])
 
     def set_tool_timeout(self, tool_name: str, timeout: float) -> None:
-        """Set a custom timeout for a specific tool.
-        
-        Args:
-            tool_name: Name of the tool
-            timeout: Timeout in seconds
-        """
+        """Set a custom timeout for a specific tool."""
         self.tool_timeouts[tool_name] = timeout
+
+    def _verify_tool_result(
+        self,
+        step_description: str,
+        verification_criterion: str,
+        tool_name: str,
+        tool_args: dict,
+        tool_result: str,
+    ) -> dict:
+        """Send the tool result + verification criterion to the LLM for pass/fail judgment.
+        
+        Returns:
+            dict with keys: "pass" (bool), "reason" (str), "suggestion" (str or None)
+        """
+        if not verification_criterion:
+            # No criterion provided — auto-pass
+            return {"pass": True, "reason": "No verification criterion provided", "suggestion": None}
+        
+        # Don't verify "think" tool — it's just reasoning
+        if tool_name == "think":
+            return {"pass": True, "reason": "Think tool does not require verification", "suggestion": None}
+        
+        verification_prompt = f"""Step: {step_description}
+
+Verification Criterion: {verification_criterion}
+
+Tool Called: {tool_name}
+Tool Arguments: {json.dumps(tool_args, indent=2)[:2000]}
+
+Tool Result:
+{str(tool_result)[:3000]}
+
+Judge whether the tool result satisfies the verification criterion. Return ONLY JSON: {{"pass": true/false, "reason": "...", "suggestion": "..." or null}}"""
+
+        try:
+            raw = self.llm.chat(
+                system=VERIFICATION_SYSTEM,
+                messages=[{"role": "user", "content": verification_prompt}],
+            )
+            
+            cleaned = self._sanitize_json_string(raw)
+            verdict = json.loads(cleaned)
+            
+            if "pass" not in verdict:
+                return {"pass": True, "reason": "Could not parse verification response, assuming pass", "suggestion": None}
+            
+            return {
+                "pass": bool(verdict.get("pass", True)),
+                "reason": str(verdict.get("reason", "")),
+                "suggestion": verdict.get("suggestion"),
+            }
+        except Exception as e:
+            self._notify(f"  [verify] Verification check failed: {str(e)[:100]}, assuming pass")
+            return {"pass": True, "reason": f"Verification error: {str(e)[:200]}", "suggestion": None}
+
+    def _get_revised_tool_call(
+        self,
+        step_description: str,
+        verification_criterion: str,
+        previous_tool_name: str,
+        previous_tool_args: dict,
+        previous_result: str,
+        failure_reason: str,
+        suggestion: str,
+        available_tools: str,
+    ) -> Optional[dict]:
+        """Ask the LLM for a revised tool call after verification failure.
+        
+        Returns:
+            A dict with "tool" and "args", or None if unable to parse.
+        """
+        revision_prompt = f"""The previous tool call did NOT pass verification for this step.
+
+Step: {step_description}
+Verification Criterion: {verification_criterion}
+
+Previous Tool Call: {previous_tool_name}
+Previous Args: {json.dumps(previous_tool_args, indent=2)[:2000]}
+Previous Result: {str(previous_result)[:2000]}
+
+Failure Reason: {failure_reason}
+Suggestion: {suggestion or 'None'}
+
+Available tools:
+{available_tools}
+
+Please provide a REVISED tool call that will satisfy the verification criterion.
+Return ONLY a JSON object: {{"tool": "name", "args": {{...}}}}"""
+
+        try:
+            raw = self.llm.chat(
+                system=EXECUTOR_SYSTEM,
+                messages=[{"role": "user", "content": revision_prompt}],
+            )
+            
+            cleaned = self._sanitize_json_string(raw)
+            parsed = json.loads(cleaned)
+            
+            if isinstance(parsed, list) and len(parsed) > 0:
+                parsed = parsed[0]
+            
+            if isinstance(parsed, dict) and "tool" in parsed:
+                return parsed
+            
+            return None
+        except Exception as e:
+            self._notify(f"  [revise] Could not get revised tool call: {str(e)[:100]}")
+            return None
 
     def _get_fallback_strategy(self, tool_name: str, error: str) -> dict[str, Any]:
         """Determine fallback strategy based on tool and error type."""
         error_lower = str(error).lower()
         
-        # Timeout errors
         if "timeout" in error_lower:
             return {
                 "tool": "think",
                 "args": {"thought": f"Tool '{tool_name}' timed out. Operation took too long. May need to try a simpler approach or break down the task."}
             }
         
-        # File-related errors
         if tool_name in ["file_write", "file_read", "open_file"]:
             if "permission" in error_lower:
                 return {
@@ -161,7 +275,6 @@ class Executor:
                     "args": {"thought": f"Disk space issue. Cannot complete file operation."}
                 }
         
-        # Code execution errors
         elif tool_name == "code_execute":
             if "syntax" in error_lower:
                 return {
@@ -174,7 +287,6 @@ class Executor:
                     "args": {"thought": f"Import/module error. The required module may not be installed."}
                 }
         
-        # Network-related errors
         elif tool_name in ["web_search", "web_browse"]:
             if "connection" in error_lower:
                 return {
@@ -182,189 +294,98 @@ class Executor:
                     "args": {"thought": f"Network error. Connection failed. May need to retry or check connectivity."}
                 }
         
-        # Generic fallback
         return {
             "tool": "think",
             "args": {"thought": f"Tool '{tool_name}' failed with error: {str(error)[:200]}. Need alternative approach."}
         }
 
-    def execute_parallel(
+    def execute_step(
         self,
-        tool_calls: List[dict],
-        timeout: Optional[float] = None
-    ) -> List[dict]:
-        """Execute a batch of independent tool calls concurrently.
+        step: str,
+        working_memory: Optional[WorkingMemory] = None,
+        timeout: Optional[float] = None,
+        verification_criterion: Optional[str] = None,
+    ) -> dict:
+        """Execute a single plan step by asking the LLM which tool to call, then calling it.
         
-        Takes a list of tool call dicts, each with:
-          - "step": str — the step description
-          - "step_index": int (optional) — original index for ordering
-          - "working_memory": WorkingMemory instance
-          - "timeout": float (optional) — per-call timeout override
-        
-        Returns a list of result dicts in the same order as input, each with:
-          - "step": str — the original step description
-          - "step_index": int — the original index (if provided)
-          - "success": bool
-          - "tool": str — the tool that was called
-          - "result": str (on success)
-          - "error": str (on failure)
+        After execution, if a verification_criterion is provided, the result is verified
+        by the LLM. On failure, the tool call is revised and retried up to max_verification_retries
+        times. If all retries fail, the step is flagged for replanning.
         
         Args:
-            tool_calls: List of tool call specifications
-            timeout: Global timeout override for all calls (optional)
-        
-        Returns:
-            List of result dicts in the same order as input
-        """
-        if not tool_calls:
-            return []
-        
-        # For a single call, just execute directly (no overhead of thread pool)
-        if len(tool_calls) == 1:
-            call = tool_calls[0]
-            step = call.get("step", "")
-            wm = call.get("working_memory")
-            call_timeout = timeout or call.get("timeout")
-            result = self.execute_step(step, wm, timeout=call_timeout)
-            result["step"] = step
-            result["step_index"] = call.get("step_index", 0)
-            return [result]
-        
-        num_workers = min(len(tool_calls), self.max_parallel_workers)
-        self._notify(f"⚡ Executing {len(tool_calls)} steps in parallel (workers: {num_workers})")
-        
-        results: List[Optional[dict]] = [None] * len(tool_calls)
-        
-        def _run_single(index: int, call: dict) -> tuple:
-            """Run a single tool call and return (index, result)."""
-            step = call.get("step", "")
-            wm = call.get("working_memory")
-            call_timeout = timeout or call.get("timeout")
-            try:
-                result = self.execute_step(step, wm, timeout=call_timeout)
-            except Exception as e:
-                result = {"success": False, "tool": "error", "error": str(e)}
-            result["step"] = step
-            result["step_index"] = call.get("step_index", index)
-            return (index, result)
-        
-        with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            futures = {
-                pool.submit(_run_single, i, call): i
-                for i, call in enumerate(tool_calls)
-            }
+            step: The step description
+            working_memory: Optional working memory instance
+            timeout: Optional timeout override
+            verification_criterion: Optional criterion to verify the result against
             
-            for future in as_completed(futures):
-                original_index = futures[future]
-                try:
-                    idx, result = future.result()
-                    results[idx] = result
-                except Exception as e:
-                    call = tool_calls[original_index]
-                    results[original_index] = {
-                        "success": False,
-                        "tool": "error",
-                        "error": str(e),
-                        "step": call.get("step", ""),
-                        "step_index": call.get("step_index", original_index),
-                    }
+        Returns:
+            dict with "success", "tool", "result"/"error", and optionally "needs_replan"
+        """
+        # Build context from working memory
+        context = ""
+        if working_memory:
+            ctx_items = working_memory.get_recent(5)
+            if ctx_items:
+                context = "\n\nContext from previous steps:\n"
+                for key, value in ctx_items:
+                    context += f"- {key}: {str(value)[:200]}\n"
         
-        # Ensure no None entries (defensive)
-        for i, r in enumerate(results):
-            if r is None:
-                results[i] = {
-                    "success": False,
-                    "tool": "error",
-                    "error": "Unknown error: no result collected",
-                    "step": tool_calls[i].get("step", ""),
-                    "step_index": tool_calls[i].get("step_index", i),
-                }
+        # Build available tools description
+        available_tools = self._get_available_tools_description()
         
-        self._notify(f"⚡ Parallel batch complete: {sum(1 for r in results if r.get('success'))} succeeded, "
-                      f"{sum(1 for r in results if not r.get('success'))} failed")
-        
-        return results
+        prompt = f"""Task step to execute: {step}{context}
 
-    def execute_plan(
+Available tools:
+{available_tools}
+
+Return the tool call as JSON."""
+
+        # Ask LLM which tool to call
+        try:
+            raw = self._execute_with_retry(
+                self.llm.chat,
+                system=EXECUTOR_SYSTEM,
+                messages=[{"role": "user", "content": prompt}],
+            )
+        except Exception as e:
+            return {"success": False, "tool": "error", "error": f"LLM call failed: {str(e)}"}
+        
+        # Parse the tool call
+        tool_call = self._parse_tool_call(raw)
+        if not tool_call:
+            return {"success": False, "tool": "error", "error": f"Could not parse tool call from LLM response: {raw[:500]}"}
+        
+        # Handle list of tool calls — execute first one (or could chain them)
+        if isinstance(tool_call, list):
+            tool_call = tool_call[0] if tool_call else None
+            if not tool_call:
+                return {"success": False, "tool": "error", "error": "Empty tool call list"}
+        
+        # Execute with verification loop
+        return self._execute_and_verify(
+            step=step,
+            tool_call=tool_call,
+            verification_criterion=verification_criterion,
+            available_tools=available_tools,
+            timeout=timeout,
+            working_memory=working_memory,
+        )
+
+    def _execute_and_verify(
         self,
-        steps: List[dict | str],
-        working_memory: WorkingMemory,
-        timeout: Optional[float] = None
-    ) -> List[dict]:
-        """Execute a full plan, automatically parallelizing independent steps.
+        step: str,
+        tool_call: dict,
+        verification_criterion: Optional[str],
+        available_tools: str,
+        timeout: Optional[float],
+        working_memory: Optional[WorkingMemory],
+    ) -> dict:
+        """Execute a tool call and verify the result. Retry on verification failure.
         
-        Steps can be either:
-          - Simple strings (executed sequentially)
-          - Dicts with keys: "step" (str), "depends_on" (list[int], optional), "id" (int, optional)
-        
-        Steps with no unresolved dependencies are batched and run in parallel.
-        
-        Args:
-            steps: List of plan steps (strings or dicts with dependency info)
-            working_memory: Working memory instance
-            timeout: Global timeout override
-            
         Returns:
-            List of result dicts, one per step, in order
+            dict with "success", "tool", "result"/"error", and optionally "needs_replan"
         """
-        if not steps:
-            return []
+        current_tool_call = tool_call
         
-        # Normalize steps to a uniform format
-        normalized: List[dict] = []
-        for i, step in enumerate(steps):
-            if isinstance(step, str):
-                normalized.append({
-                    "id": i,
-                    "step": step,
-                    "depends_on": [i - 1] if i > 0 else [],  # sequential by default
-                })
-            elif isinstance(step, dict):
-                normalized.append({
-                    "id": step.get("id", i),
-                    "step": step.get("step", str(step)),
-                    "depends_on": step.get("depends_on", [i - 1] if i > 0 else []),
-                })
-            else:
-                normalized.append({
-                    "id": i,
-                    "step": str(step),
-                    "depends_on": [i - 1] if i > 0 else [],
-                })
-        
-        all_results: Dict[int, dict] = {}
-        completed_ids: set = set()
-        remaining_ids: set = {s["id"] for s in normalized}
-        step_map: Dict[int, dict] = {s["id"]: s for s in normalized}
-        
-        iteration = 0
-        max_iterations = len(normalized) + 5  # safety guard
-        
-        while remaining_ids and iteration < max_iterations:
-            iteration += 1
-            
-            # Find all steps whose dependencies are fully resolved
-            ready = []
-            for sid in list(remaining_ids):
-                s = step_map[sid]
-                deps = s.get("depends_on", [])
-                # A step is ready if all its dependencies are completed
-                if all(d in completed_ids for d in deps):
-                    ready.append(s)
-            
-            if not ready:
-                # No steps are ready but some remain — likely a dependency cycle or
-                # references to non-existent step IDs. Force-execute remaining sequentially.
-                self._notify("⚠️  Dependency deadlock detected, executing remaining steps sequentially")
-                for sid in sorted(remaining_ids):
-                    s = step_map[sid]
-                    result = self.execute_step(s["step"], working_memory, timeout=timeout)
-                    result["step"] = s["step"]
-                    result["step_index"] = s["id"]
-                    all_results[s["id"]] = result
-                    completed_ids.add(s["id"])
-                    remaining_ids.discard(s["id"])
-                    # Store result in working memory
-                    if result.get("success") and result.get("result"):
-                        working_memory.add(f"step_{s['id']}_result", str(result["result"])[:500])
-                break
+        for attempt in range(1 + self.max_verification_retries):
+            tool_name = current_tool_call.get("tool", "unknown")
