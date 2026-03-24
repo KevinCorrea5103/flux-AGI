@@ -85,11 +85,26 @@ def shell_execute(command: str, timeout: int = 30) -> str:
         return f"[Shell error: {e}]"
 
 
+def launch_background(command: str) -> str:
+    """Launch a long-running process in the background (servers, daemons, etc.)."""
+    try:
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=Path.home(),
+        )
+        return f"Launched in background (PID {process.pid}): {command}"
+    except Exception as e:
+        return f"[Launch error: {e}]"
+
+
 def register_code_tools(registry: Any) -> None:
     """Register code execution tools."""
     registry.register(Tool(
         name="code_execute",
-        description="Execute Python code and return the output. Code runs in a temporary file.",
+        description="Execute Python code and return the output. Code runs in a temporary file. Max 30s.",
         parameters={
             "code": "Python source code to execute",
             "timeout": "Max execution time in seconds (default 30)",
@@ -99,11 +114,20 @@ def register_code_tools(registry: Any) -> None:
     ))
     registry.register(Tool(
         name="shell",
-        description="Execute a shell command and return output. Destructive commands are blocked.",
+        description="Execute a shell command and return output. Max 30s. For servers use launch_background.",
         parameters={
             "command": "Shell command to execute",
             "timeout": "Max execution time in seconds (default 30)",
         },
         fn=shell_execute,
+        category="code",
+    ))
+    registry.register(Tool(
+        name="launch_background",
+        description="Launch a long-running process in the background (web servers, daemons). Returns immediately with PID.",
+        parameters={
+            "command": "Shell command to run in background",
+        },
+        fn=launch_background,
         category="code",
     ))

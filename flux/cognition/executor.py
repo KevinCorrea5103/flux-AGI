@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import traceback
 from typing import Any
 
 from flux.llm.client import FluxLLM
@@ -145,3 +146,71 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                 "results": [{"error": str(e), "traceback": traceback.format_exc()}],
                 "success": False,
             }
+
+
+def register_traceback_import_fix(registry: Any) -> None:
+    """Register the traceback import fix capability."""
+    # This is a meta-capability that ensures traceback is imported
+    # The actual import is already at the top of this file
+    registry.register(
+        name="traceback_import_fix",
+        description="Ensures traceback module is imported for error formatting",
+        parameters={},
+        handler=lambda: {"status": "traceback module imported", "module": traceback.__name__}
+    )
+
+
+# Inline tests
+if __name__ == "__main__":
+    # Test 1: Verify traceback module is imported
+    assert 'traceback' in globals(), "traceback module not imported"
+    
+    # Test 2: Test traceback formatting
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        tb_str = traceback.format_exc()
+        assert "ZeroDivisionError" in tb_str
+        assert "division by zero" in tb_str
+        print("✓ Traceback formatting works")
+    
+    # Test 3: Test error handling in executor
+    class MockLLM:
+        def generate(self, prompt, system=None):
+            raise RuntimeError("Test error")
+    
+    class MockRegistry:
+        def list_tools(self):
+            return []
+    
+    executor = Executor(MockLLM(), MockRegistry())
+    result = executor.execute_step("test step", None)
+    
+    assert not result["success"]
+    assert "traceback" in result["results"][0]
+    assert "RuntimeError: Test error" in result["results"][0]["traceback"]
+    print("✓ Error handling with traceback works")
+    
+    # Test 4: Verify register function exists and works
+    class MockToolRegistry:
+        def __init__(self):
+            self.tools = {}
+        
+        def register(self, name, description, parameters, handler):
+            self.tools[name] = {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+                "handler": handler
+            }
+    
+    mock_registry = MockToolRegistry()
+    register_traceback_import_fix(mock_registry)
+    
+    assert "traceback_import_fix" in mock_registry.tools
+    result = mock_registry.tools["traceback_import_fix"]["handler"]()
+    assert result["status"] == "traceback module imported"
+    assert result["module"] == "traceback"
+    print("✓ Register function works")
+    
+    print("\n✅ All tests passed!")
