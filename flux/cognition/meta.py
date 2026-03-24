@@ -9,6 +9,7 @@ for each improvement and stores evolution lineage as a scored DAG.
 
 from __future__ import annotations
 
+import logging
 import socket
 import time
 import uuid
@@ -18,6 +19,8 @@ from typing import Any
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
+
+logger = logging.getLogger(__name__)
 
 
 class Confidence(Enum):
@@ -95,6 +98,16 @@ class EvolutionNode:
     reverted: bool = False
 
 
+@dataclass
+class RollbackRecord:
+    """Captures details about a rollback operation."""
+    rolled_back_node_id: str
+    restored_parent_ids: list[str]
+    reason: str
+    metrics_delta: FitnessDelta
+    timestamp: float = field(default_factory=time.time)
+
+
 class EvolutionTracker:
     """Records each improvement's before/after metrics and maintains a scored DAG.
 
@@ -102,13 +115,21 @@ class EvolutionTracker:
     * Recommend reverting harmful changes (negative fitness delta).
     * Prioritise dimensions that yield the highest compound gains.
     * Trace the full lineage of how the system evolved.
+    * Rollback changes whose post-metrics regressed below a configurable threshold.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, regression_threshold: float = 0.0) -> None:
         # node_id → EvolutionNode
         self._nodes: dict[str, EvolutionNode] = {}
         # Roots are nodes with no parents
         self._root_ids: set[str] = set()
+        # Active node IDs — the current "head" states of the DAG
+        self._active_ids: set[str] = set()
+        # History of rollback operations
+        self._rollback_history: list[RollbackRecord] = []
+        # Configurable threshold: if compound_score < this, the change is
+        # considered a regression and eligible for automatic rollback.
+        self.regression_threshold: float = regression_threshold
 
     # ------------------------------------------------------------------
     # Core helpers
@@ -165,17 +186,150 @@ class EvolutionTracker:
         for pid in parent_ids:
             if pid in self._nodes:
                 self._nodes[pid].child_ids.append(node_id)
+            # The child supersedes its parents as active
+            self._active_ids.discard(pid)
 
         if not parent_ids:
             self._root_ids.add(node_id)
 
         self._nodes[node_id] = node
+        self._active_ids.add(node_id)
         return node
 
     def mark_reverted(self, node_id: str) -> None:
         """Flag a node as reverted (harmful change rolled back)."""
         if node_id in self._nodes:
             self._nodes[node_id].reverted = True
+            self._active_ids.discard(node_id)
+
+    # ------------------------------------------------------------------
+    # Rollback
+    # ------------------------------------------------------------------
+
+    def rollback(self, node_id: str, reason: str | None = None) -> RollbackRecord | None:
+        """Roll back an evolution node, restoring its parent(s) as active.
+
+        This method:
+        1. Marks the target node as reverted in the DAG.
+        2. Restores each parent node as active (un-reverted).
+        3. Logs the rollback reason and the metrics delta of the reverted node.
+        4. Returns a ``RollbackRecord`` with full details, or ``None`` if the
+           node ID was not found.
+
+        Parameters
+        ----------
+        node_id:
+            The ID of the evolution node to roll back.
+        reason:
+            Human-readable explanation for why the rollback is happening.
+            Defaults to a generic message if not supplied.
+        """
+        node = self._nodes.get(node_id)
+        if node is None:
+            logger.warning("Rollback requested for unknown node_id=%s", node_id)
+            return None
+
+        if node.reverted:
+            logger.info(
+                "Node %s is already reverted; returning existing rollback info.",
+                node_id,
+            )
+            # Still produce a record so the caller gets feedback
+            reason = reason or "Node was already reverted."
+            record = RollbackRecord(
+                rolled_back_node_id=node_id,
+                restored_parent_ids=[],
+                reason=reason,
+                metrics_delta=node.fitness_delta,
+            )
+            self._rollback_history.append(record)
+            return record
+
+        # Default reason
+        if reason is None:
+            reason = (
+                f"Compound score {node.fitness_delta.compound_score:.4f} "
+                f"fell below regression threshold {self.regression_threshold:.4f}."
+            )
+
+        # 1. Mark the node as reverted
+        node.reverted = True
+        self._active_ids.discard(node_id)
+
+        # 2. Restore parent nodes as active
+        restored_parents: list[str] = []
+        for pid in node.parent_ids:
+            parent = self._nodes.get(pid)
+            if parent is not None:
+                # Only restore if the parent isn't itself reverted
+                if not parent.reverted:
+                    self._active_ids.add(pid)
+                    restored_parents.append(pid)
+                    logger.info(
+                        "Restored parent node %s as active after rollback of %s.",
+                        pid,
+                        node_id,
+                    )
+                else:
+                    logger.info(
+                        "Parent node %s is itself reverted; not restoring.",
+                        pid,
+                    )
+
+        # If the node was a root with no parents, re-add it to roots tracking
+        # but it stays reverted — there's nothing to restore.
+        if not node.parent_ids:
+            logger.info(
+                "Rolled-back node %s has no parents (root node); "
+                "no prior state to restore.",
+                node_id,
+            )
+
+        # 3. Build the rollback record
+        record = RollbackRecord(
+            rolled_back_node_id=node_id,
+            restored_parent_ids=restored_parents,
+            reason=reason,
+            metrics_delta=node.fitness_delta,
+        )
+        self._rollback_history.append(record)
+
+        logger.info(
+            "Rolled back node %s (dimension=%s, compound_score=%.4f). "
+            "Reason: %s. Restored parents: %s.",
+            node_id,
+            node.dimension,
+            node.fitness_delta.compound_score,
+            reason,
+            restored_parents,
+        )
+
+        return record
+
+    def auto_rollback_regressions(self) -> list[RollbackRecord]:
+        """Automatically roll back any active nodes whose compound score
+        is below ``self.regression_threshold``.
+
+        Returns a list of ``RollbackRecord`` for every node that was
+        rolled back.
+        """
+        records: list[RollbackRecord] = []
+        # Snapshot active IDs to avoid mutating the set during iteration
+        candidates = list(self._active_ids)
+        for nid in candidates:
+            node = self._nodes.get(nid)
+            if node is None or node.reverted:
+                continue
+            if node.fitness_delta.compound_score < self.regression_threshold:
+                reason = (
+                    f"Auto-rollback: compound score "
+                    f"{node.fitness_delta.compound_score:.4f} < "
+                    f"threshold {self.regression_threshold:.4f}."
+                )
+                record = self.rollback(nid, reason=reason)
+                if record is not None:
+                    records.append(record)
+        return records
 
     # ------------------------------------------------------------------
     # Queries
@@ -191,6 +345,16 @@ class EvolutionTracker:
     @property
     def root_ids(self) -> set[str]:
         return set(self._root_ids)
+
+    @property
+    def active_ids(self) -> set[str]:
+        """Return the set of currently active (non-reverted head) node IDs."""
+        return set(self._active_ids)
+
+    @property
+    def rollback_history(self) -> list[RollbackRecord]:
+        """Return the full history of rollback operations."""
+        return list(self._rollback_history)
 
     def harmful_changes(self) -> list[EvolutionNode]:
         """Return nodes whose fitness delta is negative and not yet reverted."""
@@ -260,6 +424,8 @@ class EvolutionTracker:
     def reset(self) -> None:
         self._nodes.clear()
         self._root_ids.clear()
+        self._active_ids.clear()
+        self._rollback_history.clear()
 
 
 # Exception types we consider "network/timeout/malformed" errors
@@ -313,10 +479,12 @@ class MetaCognition:
     revert, or prioritise.
     """
 
-    def __init__(self, llm: FluxLLM):
+    def __init__(self, llm: FluxLLM, regression_threshold: float = 0.0):
         self.llm = llm
         self.reflection_history: list[Reflection] = []
-        self.evolution_tracker = EvolutionTracker()
+        self.evolution_tracker = EvolutionTracker(
+            regression_threshold=regression_threshold,
+        )
 
     # ------------------------------------------------------------------
     # Snapshot helpers
@@ -442,13 +610,15 @@ class MetaCognition:
         delta = EvolutionTracker.compute_fitness_delta(before_snapshot, after_snapshot)
         best_dim = max(delta.per_dimension, key=lambda d: abs(delta.per_dimension[d]), default="general")
 
-        self.evolution_tracker.record_improvement(
-            evolution_id=f"step_{len(self.reflection_history)}",
-            dimension=best_dim,
+        node = self.evolution_tracker.record_improvement(
             description=step,
+            dimension=best_dim,
             before=before_snapshot,
             after=after_snapshot,
         )
+
+        # Automatically roll back any regressions below the threshold
+        self.evolution_tracker.auto_rollback_regressions()
 
         return reflection
 
