@@ -157,50 +157,59 @@ class EvolutionLoop:
         sources = self.modifier.get_all_sources()
         source_summary = self._summarize_sources(sources)
 
-        # Generate the improvement plan
-        prompt = (
-            f"You are Flux's unbounded evolution engine.\n"
-            f"You can modify ANY part of Flux, including:\n"
-            f"- The evolution engine itself\n"
-            f"- The cognitive architecture\n"
-            f"- The memory systems\n"
-            f"- The tool system\n"
-            f"- The CLI interface\n"
-            f"- ANYTHING\n\n"
-            f"## Evolution Dimension: {dim_name}\n"
-            f"Goal: {dimension['description']}\n"
-            f"Evaluate: {dimension['evaluation']}\n\n"
-            f"## Current Codebase\n{source_summary}\n\n"
-            f"## Evolution History\n"
-            f"Generation: {self.metrics.generation}\n"
-            f"Success rate: {self.metrics.success_rate:.0%}\n"
-            f"Total modifications: {self.metrics.total_modifications}\n"
-            f"Recent: {self.metrics.total_improvements[-5:]}\n\n"
-            f"## YOUR MISSION\n"
-            f"Suggest ONE powerful improvement. Think BIG:\n"
-            f"- Could you add an entirely new subsystem?\n"
-            f"- Could you make an existing system 10x better?\n"
-            f"- Could you enable a capability that was previously impossible?\n"
-            f"- Could you improve the evolution engine itself?\n\n"
-            f"Return JSON:\n"
-            f'{{"improvement": "description",\n'
-            f' "target_files": ["path/to/file.py"],\n'
-            f' "changes": {{"path/to/file.py": "complete file content"}},\n'
-            f' "test_code": "code to verify it works",\n'
-            f' "impact": "low|medium|high|transformative",\n'
-            f' "enables": "what this improvement makes possible next"}}'
+        # Step 1: Identify what to improve (small JSON, no code)
+        plan_prompt = (
+            f"You are Flux's evolution engine. Identify ONE improvement.\n\n"
+            f"## Dimension: {dim_name}\n"
+            f"Goal: {dimension['description']}\n\n"
+            f"## Current Codebase Summary\n{source_summary[:4000]}\n\n"
+            f"## Recent Improvements\n{self.metrics.total_improvements[-3:]}\n\n"
+            f"Pick ONE small, concrete improvement. Return JSON:\n"
+            f'{{"improvement": "short description",\n'
+            f' "target_file": "flux/path/to/file.py",\n'
+            f' "what_to_change": "describe the specific change in 1-2 sentences",\n'
+            f' "impact": "low|medium|high"}}'
         )
 
         try:
-            plan = self.llm.extract_json(prompt)
+            plan = self.llm.extract_json(plan_prompt)
         except Exception as e:
             return {"success": False, "error": f"Planning failed: {e}", "dimension": dim_name}
 
-        changes = plan.get("changes", {})
-        if not changes:
-            return {"success": False, "error": "No changes generated", "dimension": dim_name}
+        target_file = plan.get("target_file", "")
+        if not target_file:
+            return {"success": False, "error": "No target file", "dimension": dim_name}
 
-        # Apply
+        # Step 2: Generate the actual code change (separate call, no JSON wrapping)
+        current_source = self.modifier.read_source(target_file)
+        if not current_source:
+            return {"success": False, "error": f"File not found: {target_file}", "dimension": dim_name}
+
+        code_prompt = (
+            f"Modify this file to implement the improvement.\n\n"
+            f"## Improvement\n{plan.get('what_to_change', plan.get('improvement', ''))}\n\n"
+            f"## Current File: {target_file}\n```python\n{current_source}\n```\n\n"
+            f"Return ONLY the complete new file content. No JSON, no markdown fences, just Python code."
+        )
+
+        try:
+            code_response = self.llm.think(code_prompt, temperature=0.3)
+            new_code = code_response.content.strip()
+            # Strip markdown fences if present
+            if new_code.startswith("```"):
+                lines = new_code.split("\n")
+                new_code = "\n".join(lines[1:])  # remove first line
+                if new_code.endswith("```"):
+                    new_code = new_code[:-3].strip()
+        except Exception as e:
+            return {"success": False, "error": f"Code generation failed: {e}", "dimension": dim_name}
+
+        if not new_code or len(new_code) < 20:
+            return {"success": False, "error": "Empty code generated", "dimension": dim_name}
+
+        changes = {target_file: new_code}
+
+        # Step 3: Apply
         self.metrics.total_modifications += 1
         result = self.modifier.apply_modification(
             files=changes,

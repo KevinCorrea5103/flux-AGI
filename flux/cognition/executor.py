@@ -90,7 +90,8 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
         self._notify(f"🔧 Executing: {step}")
         
         try:
-            response = self.llm.generate(prompt, system=EXECUTOR_SYSTEM)
+            llm_response = self.llm.think(prompt, system=EXECUTOR_SYSTEM, temperature=0.2)
+            response = llm_response.content
             
             # Sanitize the response
             sanitized = self._sanitize_json_string(response)
@@ -114,103 +115,38 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
             if isinstance(tool_calls, dict):
                 tool_calls = [tool_calls]
             
-            results = []
+            # Execute each tool call
+            all_results = []
+            last_tool = "think"
+            last_result = ""
             for call in tool_calls:
-                tool_name = call.get("tool")
+                tool_name = call.get("tool", "think")
                 args = call.get("args", {})
-                
+                last_tool = tool_name
+
                 if tool_name == "think":
-                    # Special case: thinking doesn't use tool registry
-                    self._notify(f"💭 {args.get('thought', 'Thinking...')}")
-                    results.append({"tool": "think", "result": args.get("thought")})
+                    thought = args.get("thought", "")
+                    self._notify(f"  [think] {thought[:120]}")
+                    last_result = thought
+                    all_results.append(thought)
                 elif self.tool_registry and tool_name:
-                    self._notify(f"🔨 Calling {tool_name}...")
-                    result = self.tool_registry.execute(tool_name, **args)
-                    results.append({"tool": tool_name, "args": args, "result": result})
+                    args_preview = ", ".join(f"{k}={repr(v)[:50]}" for k, v in args.items())
+                    self._notify(f"  [exec] {tool_name}({args_preview})")
+                    try:
+                        clean_args = {k: v for k, v in args.items() if v is not None}
+                        result = self.tool_registry.call(tool_name, **clean_args)
+                        self._notify(f"    -> {str(result)[:150]}")
+                        last_result = result
+                        all_results.append(str(result))
+                    except Exception as tool_err:
+                        self._notify(f"    -> ERROR: {tool_err}")
+                        return {"success": False, "tool": tool_name, "error": str(tool_err)}
                 else:
-                    results.append({"error": f"Unknown tool: {tool_name}"})
-            
-            return {
-                "step": step,
-                "tool_calls": tool_calls,
-                "results": results,
-                "success": all("error" not in r for r in results),
-            }
-            
+                    return {"success": False, "tool": tool_name, "error": f"Unknown tool: {tool_name}"}
+
+            combined = "; ".join(str(r)[:200] for r in all_results)
+            return {"success": True, "tool": last_tool, "result": combined}
+
         except Exception as e:
-            # Robust error recovery
-            self._notify(f"❌ Execution error: {str(e)}")
-            return {
-                "step": step,
-                "tool_calls": [{"tool": "think", "args": {"thought": f"Error during execution: {str(e)}"}}],
-                "results": [{"error": str(e), "traceback": traceback.format_exc()}],
-                "success": False,
-            }
-
-
-def register_traceback_import_fix(registry: Any) -> None:
-    """Register the traceback import fix capability."""
-    # This is a meta-capability that ensures traceback is imported
-    # The actual import is already at the top of this file
-    registry.register(
-        name="traceback_import_fix",
-        description="Ensures traceback module is imported for error formatting",
-        parameters={},
-        handler=lambda: {"status": "traceback module imported", "module": traceback.__name__}
-    )
-
-
-# Inline tests
-if __name__ == "__main__":
-    # Test 1: Verify traceback module is imported
-    assert 'traceback' in globals(), "traceback module not imported"
-    
-    # Test 2: Test traceback formatting
-    try:
-        1 / 0
-    except ZeroDivisionError:
-        tb_str = traceback.format_exc()
-        assert "ZeroDivisionError" in tb_str
-        assert "division by zero" in tb_str
-        print("✓ Traceback formatting works")
-    
-    # Test 3: Test error handling in executor
-    class MockLLM:
-        def generate(self, prompt, system=None):
-            raise RuntimeError("Test error")
-    
-    class MockRegistry:
-        def list_tools(self):
-            return []
-    
-    executor = Executor(MockLLM(), MockRegistry())
-    result = executor.execute_step("test step", None)
-    
-    assert not result["success"]
-    assert "traceback" in result["results"][0]
-    assert "RuntimeError: Test error" in result["results"][0]["traceback"]
-    print("✓ Error handling with traceback works")
-    
-    # Test 4: Verify register function exists and works
-    class MockToolRegistry:
-        def __init__(self):
-            self.tools = {}
-        
-        def register(self, name, description, parameters, handler):
-            self.tools[name] = {
-                "name": name,
-                "description": description,
-                "parameters": parameters,
-                "handler": handler
-            }
-    
-    mock_registry = MockToolRegistry()
-    register_traceback_import_fix(mock_registry)
-    
-    assert "traceback_import_fix" in mock_registry.tools
-    result = mock_registry.tools["traceback_import_fix"]["handler"]()
-    assert result["status"] == "traceback module imported"
-    assert result["module"] == "traceback"
-    print("✓ Register function works")
-    
-    print("\n✅ All tests passed!")
+            self._notify(f"  [error] {e}")
+            return {"success": False, "tool": "error", "error": str(e)}

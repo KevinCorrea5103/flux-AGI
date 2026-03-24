@@ -54,6 +54,8 @@ class FluxCLI:
         self.console = Console(theme=FLUX_THEME)
         self.config = config or FluxConfig()
         self.agent: Flux | None = None
+        self._evolving = False
+        self._evo_thread = None
 
     def _init_agent(self) -> None:
         """Initialize Flux with all systems."""
@@ -154,7 +156,8 @@ class FluxCLI:
                 "- `/evolve-bg start` — Continuous background evolution\n"
                 "- `/evolve-bg stop` — Stop background evolution\n"
                 "- `/rollback` — Undo last modification\n"
-                "- `/unleash` — Run 10 rapid evolution cycles\n\n"
+                "- `/unleash` — Run 10 rapid evolution cycles\n"
+                "- `/autoevolve` — Start autonomous indefinite evolution\n\n"
                 "### Cognition\n"
                 "- `/reason <text>` — Run neurosymbolic reasoning\n"
                 "- `/consolidate` — Run memory consolidation\n"
@@ -374,6 +377,13 @@ class FluxCLI:
                 )
             return True
 
+        if cmd == "/autoevolve":
+            if not self._evolving:
+                self._start_auto_evolution()
+            else:
+                self.console.print("[flux.warning]Ya esta evolucionando en background.[/]")
+            return True
+
         if cmd_name == "/reason":
             if self.agent and cmd_arg:
                 with self.console.status("[flux.thinking]Reasoning..."):
@@ -406,16 +416,58 @@ class FluxCLI:
         self.console.print(f"[flux.warning]Unknown command: {cmd_name}. Try /help[/]")
         return True
 
+    def _start_auto_evolution(self) -> None:
+        """Start background evolution that prints progress to terminal."""
+        import threading
+
+        if not self.agent or not self.agent.evolution:
+            return
+
+        def _evolution_loop():
+            import time
+            while self._evolving:
+                try:
+                    result = self.agent.evolution.evolve_once()
+                    if result.get("success"):
+                        self.console.print(
+                            f"\n  [yellow][EVOLUCION Gen {result.get('generation', '?')}][/] "
+                            f"{result.get('improvement', 'mejora aplicada')}"
+                        )
+                    else:
+                        err = result.get("error", "")
+                        if err and "No changes" not in err:
+                            self.console.print(
+                                f"\n  [dim][EVOLUCION] {err[:100]}[/]"
+                            )
+                except Exception as e:
+                    self.console.print(f"\n  [dim][EVOLUCION error] {e}[/]")
+                time.sleep(60)  # evolve every 60 seconds
+
+        self._evolving = True
+        self._evo_thread = threading.Thread(target=_evolution_loop, daemon=True)
+        self._evo_thread.start()
+        self.console.print("[flux.success]Evolucion autonoma activada (cada 60s)[/]")
+
     def run(self) -> None:
-        """Main interaction loop."""
+        """Main interaction loop with background evolution."""
         self.console.print(Text(BANNER, style="flux.primary"))
         self._init_agent()
+        self._evolving = False
+        self._evo_thread = None
         self.console.print()
+
+        # Wire up live action display
+        def show_action(msg: str):
+            self.console.print(f"  [dim]{msg}[/]")
+
+        if self.agent:
+            self.agent.executor.on_action = show_action
 
         while True:
             try:
                 user_input = self.console.input("[bold cyan]flux>[/] ").strip()
             except (EOFError, KeyboardInterrupt):
+                self._evolving = False
                 if self.agent and self.agent.evolution:
                     self.agent.evolution.stop_background()
                 self.console.print("\n[flux.secondary]Interrupted. Goodbye.[/]")
@@ -429,20 +481,18 @@ class FluxCLI:
                     break
                 continue
 
+            # Special: if user asks for autonomous evolution, start it
+            lower = user_input.lower()
+            if any(kw in lower for kw in ["autoevolucion", "evoluciona solo", "evoluciona de forma autonoma", "evoluciones de manera indefinida"]):
+                if not self._evolving:
+                    self._start_auto_evolution()
+
             # Process through cognitive loop — show live progress
             self.console.print()
-
-            # Wire up live action display
-            def show_action(msg: str):
-                self.console.print(f"  [dim]{msg}[/]")
-
-            self.agent.executor.on_action = show_action
-
             try:
                 self.console.print("[flux.thinking]Pensando...[/]")
                 response = self.agent.think(user_input)
 
-                # Check if evolution happened
                 if response.startswith("[I evolved"):
                     self.console.print(Panel(
                         Markdown(response),
@@ -460,7 +510,6 @@ class FluxCLI:
             except Exception as e:
                 self.console.print(f"[flux.error]Error: {e}[/]")
 
-            # Show compact status after each interaction
             self._show_status_compact()
             self.console.print()
 
