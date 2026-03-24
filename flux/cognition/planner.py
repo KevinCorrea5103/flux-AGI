@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
+import re
 from typing import Any
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
 
+logger = logging.getLogger(__name__)
 
 _PLANNER_SYSTEM_BASE = """You are the planning module of Flux, an autonomous AGI on macOS.
 Decompose the goal into concrete steps that USE REAL TOOLS.
@@ -79,6 +82,114 @@ def _build_system_prompt(tools_key: tuple[str, ...] | None) -> str:
 
 # Keep the old module-level name around for any external consumers.
 PLANNER_SYSTEM = _PLANNER_SYSTEM_BASE
+
+
+def _try_extract_json_with_regex(text: str) -> list[dict[str, Any]] | None:
+    """Attempt to extract a JSON array from raw text using regex fallbacks.
+
+    This handles cases where the LLM wraps JSON in markdown fences or
+    includes extra text around the JSON array.
+
+    Returns the parsed list if successful, or None.
+    """
+    if not isinstance(text, str):
+        return None
+
+    # Try to find a JSON array in the text
+    # Pattern 1: markdown code fences
+    fence_match = re.search(r'```(?:json)?\s*(\[.*?\])\s*```', text, re.DOTALL)
+    if fence_match:
+        try:
+            result = json.loads(fence_match.group(1))
+            if isinstance(result, list):
+                return result
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # Pattern 2: find the outermost [ ... ] in the text
+    bracket_match = re.search(r'\[.*\]', text, re.DOTALL)
+    if bracket_match:
+        try:
+            result = json.loads(bracket_match.group(0))
+            if isinstance(result, list):
+                return result
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # Pattern 3: extract individual step descriptions using regex
+    # Look for patterns like "step": "..." or numbered steps
+    step_patterns = re.findall(
+        r'"step"\s*:\s*"([^"]+)"', text
+    )
+    if step_patterns:
+        return [
+            {
+                "step": s,
+                "depends_on": [i - 1] if i > 0 else [],
+                "verify": "Check that the action completed without errors",
+            }
+            for i, s in enumerate(step_patterns)
+        ]
+
+    # Pattern 4: numbered list items (e.g., "1. Use file_write to ...")
+    numbered_steps = re.findall(
+        r'^\s*\d+\.\s*(.+)$', text, re.MULTILINE
+    )
+    if numbered_steps:
+        return [
+            {
+                "step": s.strip(),
+                "depends_on": [i - 1] if i > 0 else [],
+                "verify": "Check that the action completed without errors",
+            }
+            for i, s in enumerate(numbered_steps)
+        ]
+
+    # Pattern 5: bullet list items
+    bullet_steps = re.findall(
+        r'^\s*[-*]\s+(.+)$', text, re.MULTILINE
+    )
+    if bullet_steps:
+        return [
+            {
+                "step": s.strip(),
+                "depends_on": [i - 1] if i > 0 else [],
+                "verify": "Check that the action completed without errors",
+            }
+            for i, s in enumerate(bullet_steps)
+        ]
+
+    return None
+
+
+def _make_fallback_plan(
+    goal: str,
+    error_note: str = "",
+) -> list[dict[str, Any]]:
+    """Create a single-step fallback plan when parsing fails.
+
+    Parameters
+    ----------
+    goal:
+        The original goal text.
+    error_note:
+        Optional note about what went wrong during parsing.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        A single-step plan list.
+    """
+    description = f"Directly attempt: {goal}"
+    if error_note:
+        description += f" [Plan parse error: {error_note}]"
+    return [
+        {
+            "step": description,
+            "depends_on": [],
+            "verify": "Check that the goal was achieved",
+        }
+    ]
 
 
 def _parse_plan_steps(raw: Any) -> list[dict[str, Any]]:
@@ -219,6 +330,106 @@ class PlanStep:
         )
 
 
+def _safe_parse_llm_plan(
+    raw: Any,
+    goal: str,
+    raw_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Safely parse LLM plan output with multiple fallback strategies.
+
+    Parameters
+    ----------
+    raw:
+        The parsed JSON output from the LLM (may be None if parsing failed).
+    goal:
+        The original goal, used for fallback plan generation.
+    raw_text:
+        The raw text response from the LLM, used for regex fallback extraction.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        A list of step dicts, guaranteed to be non-empty.
+    """
+    # Strategy 1: Try normal parsing of the already-parsed JSON
+    if raw is not None:
+        try:
+            return _parse_plan_steps(raw)
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.warning(
+                "Plan step validation failed: %s. Attempting regex fallback.",
+                exc,
+            )
+
+    # Strategy 2: If we have raw text, try regex extraction
+    if raw_text:
+        try:
+            regex_result = _try_extract_json_with_regex(raw_text)
+            if regex_result:
+                parsed = _parse_plan_steps(regex_result)
+                if parsed:
+                    logger.info(
+                        "Successfully extracted %d plan steps via regex fallback.",
+                        len(parsed),
+                    )
+                    return parsed
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.warning(
+                "Regex fallback parsing also failed: %s. Using fallback plan.",
+                exc,
+            )
+
+    # Strategy 3: If raw is a list, try to salvage individual items
+    if isinstance(raw, list) and raw:
+        salvaged: list[dict[str, Any]] = []
+        for i, item in enumerate(raw):
+            try:
+                if isinstance(item, str) and item.strip():
+                    salvaged.append({
+                        "step": item.strip(),
+                        "depends_on": [i - 1] if i > 0 else [],
+                        "verify": "Check that the action completed without errors",
+                    })
+                elif isinstance(item, dict) and item.get("step"):
+                    step_text = str(item["step"]).strip()
+                    if step_text:
+                        deps = item.get("depends_on", [])
+                        if not isinstance(deps, list):
+                            deps = [i - 1] if i > 0 else []
+                        # Clamp deps to valid range
+                        valid_deps = [
+                            d for d in deps
+                            if isinstance(d, (int, float))
+                            and 0 <= int(d) < i
+                        ]
+                        verify = item.get("verify", "")
+                        if not isinstance(verify, str) or not verify.strip():
+                            verify = "Check that the action completed without errors"
+                        salvaged.append({
+                            "step": step_text,
+                            "depends_on": [int(d) for d in valid_deps],
+                            "verify": verify.strip(),
+                        })
+            except Exception:
+                continue
+
+        if salvaged:
+            logger.info(
+                "Salvaged %d of %d plan steps from partially valid response.",
+                len(salvaged),
+                len(raw),
+            )
+            return salvaged
+
+    # Strategy 4: Single-step fallback
+    logger.warning(
+        "All plan parsing strategies failed for goal: %.100s. "
+        "Returning single-step fallback plan.",
+        goal,
+    )
+    return _make_fallback_plan(goal, error_note="LLM response could not be parsed")
+
+
 class Planner:
     """Generates and revises plans for achieving goals."""
 
@@ -236,6 +447,54 @@ class Planner:
         if available_tools:
             tools_key = tuple(available_tools)
         return _build_system_prompt(tools_key)
+
+    def _call_llm_for_plan(
+        self,
+        prompt: str,
+        system: str,
+        goal: str,
+    ) -> list[dict[str, Any]]:
+        """Call the LLM and safely parse the plan response.
+
+        Wraps JSON parsing in try/except with regex fallbacks and
+        returns a guaranteed non-empty list of step dicts.
+        """
+        raw = None
+        raw_text = None
+
+        try:
+            raw = self.llm.extract_json(prompt, system=system)
+        except json.JSONDecodeError as exc:
+            logger.warning(
+                "JSONDecodeError when parsing LLM plan response: %s", exc
+            )
+            # Try to get the raw text for regex fallback
+            try:
+                raw_text = self.llm.chat(prompt, system=system)
+            except Exception as inner_exc:
+                logger.warning(
+                    "Failed to get raw text from LLM for regex fallback: %s",
+                    inner_exc,
+                )
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Type/Value error when parsing LLM plan response: %s", exc
+            )
+            try:
+                raw_text = self.llm.chat(prompt, system=system)
+            except Exception as inner_exc:
+                logger.warning(
+                    "Failed to get raw text from LLM for regex fallback: %s",
+                    inner_exc,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Unexpected error when calling LLM for plan: %s (%s)",
+                exc,
+                type(exc).__name__,
+            )
+
+        return _safe_parse_llm_plan(raw, goal, raw_text)
 
     # ------------------------------------------------------------------
     # Public API
@@ -282,23 +541,27 @@ class Planner:
         )
 
         try:
-            raw = self.llm.extract_json(prompt, system=system)
-            parsed = _parse_plan_steps(raw)
+            parsed = self._call_llm_for_plan(prompt, system, goal)
             return [
                 PlanStep.from_dict(s, index=i) for i, s in enumerate(parsed)
             ]
-        except Exception:
-            pass
-
-        # Fallback: single-step plan
-        return [
-            PlanStep(
-                description=f"Directly attempt: {goal}",
-                depends_on=[],
-                verify="Check that the goal was achieved",
-                index=0,
+        except Exception as exc:
+            # Ultimate safety net: should never reach here given
+            # _call_llm_for_plan's guarantees, but just in case.
+            logger.error(
+                "Unexpected error in create_structured_plan: %s (%s). "
+                "Returning single-step fallback.",
+                exc,
+                type(exc).__name__,
             )
-        ]
+            return [
+                PlanStep(
+                    description=f"Directly attempt: {goal} [Plan creation error: {exc}]",
+                    depends_on=[],
+                    verify="Check that the goal was achieved",
+                    index=0,
+                )
+            ]
 
     def revise_plan(
         self,
@@ -345,8 +608,10 @@ class Planner:
         )
 
         try:
-            raw = self.llm.extract_json(prompt, system=system)
-            parsed = _parse_plan_steps(raw)
+            parsed = self._call_llm_for_plan(
+                prompt, system, working_memory.goal
+            )
+
             # Rebuild full plan: completed (as plain steps) + new structured steps
             completed_steps = [
                 PlanStep(
@@ -361,15 +626,20 @@ class Planner:
             new_steps = [
                 PlanStep(
                     description=s["step"],
-                    depends_on=[d + offset for d in s["depends_on"]],
-                    verify=s["verify"],
+                    depends_on=[d + offset for d in s.get("depends_on", [])],
+                    verify=s.get("verify", "Check that the action completed without errors"),
                     index=i + offset,
                 )
                 for i, s in enumerate(parsed)
             ]
             return completed_steps + new_steps
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error(
+                "Unexpected error in revise_structured_plan: %s (%s). "
+                "Keeping original plan.",
+                exc,
+                type(exc).__name__,
+            )
 
         # Keep original if revision fails — convert to PlanStep objects
         return [
