@@ -16,6 +16,7 @@ import functools
 import json
 import logging
 import re
+from collections import deque
 from typing import Any
 
 from flux.llm.client import FluxLLM
@@ -73,6 +74,14 @@ applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
 
 Be thorough but concise. Focus on actionable insights that will help create a better plan.
 Write your analysis as plain text (no JSON). This analysis will be fed into the planning phase."""
+
+
+class PlanDependencyError(Exception):
+    """Raised when plan step dependencies contain cycles or unreachable nodes."""
+
+    def __init__(self, message: str, offending_steps: list[int] | None = None):
+        self.offending_steps = offending_steps or []
+        super().__init__(message)
 
 
 @functools.lru_cache(maxsize=32)
@@ -237,6 +246,126 @@ def _make_fallback_plan(
     ]
 
 
+def _validate_dependency_graph(steps: list[dict[str, Any]]) -> None:
+    """Run a topological sort over step dependencies to detect cycles and unreachable nodes.
+
+    Parameters
+    ----------
+    steps:
+        A list of step dicts, each containing at least a ``depends_on`` key
+        with a list of integer prerequisite indices.
+
+    Raises
+    ------
+    PlanDependencyError
+        If the dependency graph contains a cycle or if any steps would be
+        unreachable (i.e., depend on steps involved in a cycle).
+    """
+    n = len(steps)
+    if n == 0:
+        return
+
+    # Build adjacency list and in-degree counts.
+    # Edge: dependency -> step  (dep must complete before step can run)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    in_degree = [0] * n
+
+    for i, step in enumerate(steps):
+        deps = step.get("depends_on", [])
+        if not isinstance(deps, list):
+            deps = []
+        for dep in deps:
+            if isinstance(dep, (int, float)):
+                dep_int = int(dep)
+                if 0 <= dep_int < n and dep_int != i:
+                    adj[dep_int].append(i)
+                    in_degree[i] += 1
+
+    # Kahn's algorithm for topological sort
+    queue: deque[int] = deque()
+    for i in range(n):
+        if in_degree[i] == 0:
+            queue.append(i)
+
+    sorted_count = 0
+    while queue:
+        node = queue.popleft()
+        sorted_count += 1
+        for neighbor in adj[node]:
+            in_degree[neighbor] -= 1
+            if in_degree[neighbor] == 0:
+                queue.append(neighbor)
+
+    if sorted_count == n:
+        # All nodes were visited — no cycles, no unreachable nodes.
+        return
+
+    # Some nodes were not visited — they are part of or blocked by a cycle.
+    offending = [i for i in range(n) if in_degree[i] > 0]
+
+    # Identify which of the offending steps are actually in a cycle vs.
+    # merely unreachable because they depend on a cycle.
+    # Steps in a cycle: those reachable from themselves through the
+    # remaining (unvisited) subgraph.
+    remaining_set = set(offending)
+    cycle_members: set[int] = set()
+
+    # Simple DFS-based cycle detection on the remaining subgraph
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = {i: WHITE for i in remaining_set}
+
+    def _dfs_find_cycle(node: int) -> bool:
+        color[node] = GRAY
+        for neighbor in adj[node]:
+            if neighbor not in remaining_set:
+                continue
+            if color[neighbor] == GRAY:
+                # Found a cycle
+                cycle_members.add(node)
+                cycle_members.add(neighbor)
+                return True
+            if color[neighbor] == WHITE:
+                if _dfs_find_cycle(neighbor):
+                    cycle_members.add(node)
+                    return True
+        color[node] = BLACK
+        return False
+
+    for node in remaining_set:
+        if color[node] == WHITE:
+            _dfs_find_cycle(node)
+
+    # Build a descriptive error message
+    step_descriptions: list[str] = []
+    for i in offending:
+        step_text = steps[i].get("step", f"<step {i}>")
+        deps = steps[i].get("depends_on", [])
+        in_cycle = " [IN CYCLE]" if i in cycle_members else " [BLOCKED BY CYCLE]"
+        step_descriptions.append(
+            f"  Step {i}: {step_text!r} (depends_on={deps}){in_cycle}"
+        )
+
+    unreachable_only = [i for i in offending if i not in cycle_members]
+
+    parts = []
+    if cycle_members:
+        parts.append(
+            f"Cycle detected among steps: {sorted(cycle_members)}"
+        )
+    if unreachable_only:
+        parts.append(
+            f"Unreachable steps (blocked by cycle): {sorted(unreachable_only)}"
+        )
+
+    message = (
+        f"Plan dependency graph validation failed. "
+        f"{' '.join(parts)}\n"
+        f"Offending steps:\n" + "\n".join(step_descriptions)
+    )
+
+    raise PlanDependencyError(message, offending_steps=offending)
+
+
 def _parse_plan_steps(raw: Any) -> list[dict[str, Any]]:
     """Parse and validate plan steps from LLM output.
 
@@ -320,6 +449,9 @@ def _parse_plan_steps(raw: Any) -> list[dict[str, Any]]:
                 f"Step {i}: expected a string or dict, got {type(item).__name__}"
             )
 
+    # Validate the dependency graph: detect cycles and unreachable nodes
+    _validate_dependency_graph(steps)
+
     return steps
 
 
@@ -400,6 +532,16 @@ def _safe_parse_llm_plan(
     if raw is not None:
         try:
             return _parse_plan_steps(raw)
+        except PlanDependencyError as exc:
+            logger.error(
+                "Plan dependency graph validation failed: %s. "
+                "Returning single-step fallback plan.",
+                exc,
+            )
+            return _make_fallback_plan(
+                goal,
+                error_note=f"Dependency graph error: {exc}",
+            )
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             logger.warning(
                 "Plan step validation failed: %s. Attempting regex fallback.",
@@ -418,6 +560,16 @@ def _safe_parse_llm_plan(
                         len(parsed),
                     )
                     return parsed
+        except PlanDependencyError as exc:
+            logger.error(
+                "Regex fallback plan has dependency graph errors: %s. "
+                "Using fallback plan.",
+                exc,
+            )
+            return _make_fallback_plan(
+                goal,
+                error_note=f"Dependency graph error: {exc}",
+            )
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             logger.warning(
                 "Regex fallback parsing also failed: %s. Using fallback plan.",
@@ -459,6 +611,20 @@ def _safe_parse_llm_plan(
                 continue
 
         if salvaged:
+            # Validate the dependency graph of salvaged steps
+            try:
+                _validate_dependency_graph(salvaged)
+            except PlanDependencyError as exc:
+                logger.error(
+                    "Salvaged plan has dependency graph errors: %s. "
+                    "Returning single-step fallback plan.",
+                    exc,
+                )
+                return _make_fallback_plan(
+                    goal,
+                    error_note=f"Dependency graph error in salvaged plan: {exc}",
+                )
+
             logger.info(
                 "Salvaged %d of %d plan steps from partially valid response.",
                 len(salvaged),
@@ -473,6 +639,26 @@ def _safe_parse_llm_plan(
         goal,
     )
     return _make_fallback_plan(goal, error_note="LLM response could not be parsed")
+
+
+def validate_plan_steps(steps: list[PlanStep]) -> None:
+    """Validate the dependency graph of a list of PlanStep objects.
+
+    This is a convenience function for external consumers who want to
+    validate a plan after construction.
+
+    Parameters
+    ----------
+    steps:
+        A list of :class:`PlanStep` objects.
+
+    Raises
+    ------
+    PlanDependencyError
+        If the dependency graph contains cycles or unreachable nodes.
+    """
+    step_dicts = [s.to_dict() for s in steps]
+    _validate_dependency_graph(step_dicts)
 
 
 class Planner:
@@ -759,9 +945,29 @@ class Planner:
 
         try:
             parsed = self._call_llm_for_plan(prompt, system, goal)
-            return [
+            plan_steps = [
                 PlanStep.from_dict(s, index=i) for i, s in enumerate(parsed)
             ]
+            # Final validation of the constructed PlanStep list
+            # (This is a safety net; _parse_plan_steps already validates,
+            # but _safe_parse_llm_plan may have used salvage paths.)
+            try:
+                validate_plan_steps(plan_steps)
+            except PlanDependencyError as dep_exc:
+                logger.error(
+                    "Final plan validation caught dependency error: %s. "
+                    "Returning single-step fallback.",
+                    dep_exc,
+                )
+                return [
+                    PlanStep(
+                        description=f"Directly attempt: {goal} [Dependency error: {dep_exc}]",
+                        depends_on=[],
+                        verify="Check that the goal was achieved",
+                        index=0,
+                    )
+                ]
+            return plan_steps
         except Exception as exc:
             # Ultimate safety net: should never reach here given
             # _call_llm_for_plan's guarantees, but just in case.
@@ -868,7 +1074,24 @@ class Planner:
                 )
                 for i, s in enumerate(parsed)
             ]
-            return completed_steps + new_steps
+            full_plan = completed_steps + new_steps
+
+            # Validate the full revised plan's dependency graph
+            try:
+                validate_plan_steps(full_plan)
+            except PlanDependencyError as dep_exc:
+                logger.error(
+                    "Revised plan dependency validation failed: %s. "
+                    "Keeping original plan.",
+                    dep_exc,
+                )
+                # Fall through to the original plan return below
+                raise  # re-raise to hit the outer except
+
+            return full_plan
+        except PlanDependencyError:
+            # Already logged above; fall through to return original plan
+            pass
         except Exception as exc:
             logger.error(
                 "Unexpected error in revise_structured_plan: %s (%s). "
