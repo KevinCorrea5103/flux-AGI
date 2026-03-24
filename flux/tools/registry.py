@@ -8,8 +8,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable
-import requests
 import json
+
+# Track available dependencies
+DEPENDENCIES = {
+    "requests": False
+}
+
+# Try to import optional dependencies
+try:
+    import requests
+    DEPENDENCIES["requests"] = True
+except ImportError:
+    pass
 
 
 @dataclass
@@ -20,6 +31,8 @@ class Tool:
     parameters: dict[str, str]  # param_name → description
     fn: Callable[..., Any]
     category: str = "general"
+    dependencies: list[str] = field(default_factory=list)  # Required dependencies
+    available: bool = True  # Whether the tool can be used
 
 
 def web_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
@@ -32,6 +45,13 @@ def web_search(query: str, max_results: int = 5) -> list[dict[str, str]]:
     Returns:
         List of search results, each containing title, link, and snippet
     """
+    if not DEPENDENCIES.get("requests"):
+        return [{
+            "title": "Dependency Error",
+            "link": "",
+            "snippet": "The 'requests' library is not installed. Please install it to use web search."
+        }]
+    
     try:
         # DuckDuckGo instant answer API
         url = "https://api.duckduckgo.com/"
@@ -102,12 +122,17 @@ class ToolRegistry:
                 "max_results": "Maximum number of results to return (optional, default: 5)"
             },
             fn=web_search,
-            category="search"
+            category="search",
+            dependencies=["requests"],
+            available=DEPENDENCIES.get("requests", False)
         )
         self.register(web_search_tool)
 
     def register(self, tool: Tool) -> None:
         """Register a new tool."""
+        # Check if tool dependencies are available
+        if hasattr(tool, 'dependencies'):
+            tool.available = all(DEPENDENCIES.get(dep, False) for dep in tool.dependencies)
         self._tools[tool.name] = tool
 
     def call(self, name: str, **kwargs: Any) -> Any:
@@ -117,6 +142,14 @@ class ToolRegistry:
                 f"Tool '{name}' not found. Available: {list(self._tools.keys())}"
             )
         tool = self._tools[name]
+        
+        # Check if tool is available before calling
+        if not tool.available:
+            missing_deps = [dep for dep in tool.dependencies if not DEPENDENCIES.get(dep, False)]
+            raise RuntimeError(
+                f"Tool '{name}' is not available. Missing dependencies: {', '.join(missing_deps)}"
+            )
+        
         return tool.fn(**kwargs)
 
     def get(self, name: str) -> Tool | None:
@@ -130,13 +163,53 @@ class ToolRegistry:
                 "description": t.description,
                 "parameters": t.parameters,
                 "category": t.category,
+                "available": t.available,
+                "dependencies": getattr(t, 'dependencies', [])
             }
             for t in self._tools.values()
         ]
 
     def list_names(self) -> list[str]:
         return list(self._tools.keys())
+    
+    def list_available_names(self) -> list[str]:
+        """List names of tools that are currently available (all dependencies met)."""
+        return [name for name, tool in self._tools.items() if tool.available]
 
     @property
     def count(self) -> int:
         return len(self._tools)
+    
+    @property
+    def available_count(self) -> int:
+        """Count of tools that are currently available."""
+        return sum(1 for tool in self._tools.values() if tool.available)
+    
+    def check_dependencies(self) -> dict[str, bool]:
+        """Check and return the status of all dependencies.
+        
+        Returns:
+            Dictionary mapping dependency names to their availability status
+        """
+        return DEPENDENCIES.copy()
+    
+    def check_tool_dependencies(self, name: str) -> dict[str, bool]:
+        """Check dependencies for a specific tool.
+        
+        Args:
+            name: The tool name to check
+            
+        Returns:
+            Dictionary mapping dependency names to their availability status
+            
+        Raises:
+            ValueError: If tool not found
+        """
+        if name not in self._tools:
+            raise ValueError(f"Tool '{name}' not found")
+        
+        tool = self._tools[name]
+        if not hasattr(tool, 'dependencies'):
+            return {}
+        
+        return {dep: DEPENDENCIES.get(dep, False) for dep in tool.dependencies}
