@@ -7,6 +7,7 @@ import re
 import time
 import traceback
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
@@ -84,9 +85,27 @@ class Executor:
                 else:
                     raise last_error
 
+    def _execute_with_timeout(self, func, timeout, *args, **kwargs):
+        """Execute a function with a timeout."""
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(func, *args, **kwargs)
+            try:
+                return future.result(timeout=timeout)
+            except FuturesTimeoutError:
+                # Cancel the future if possible
+                future.cancel()
+                raise TimeoutError(f"Tool execution exceeded timeout of {timeout} seconds")
+
     def _get_fallback_strategy(self, tool_name: str, error: str) -> dict[str, Any]:
         """Determine fallback strategy based on tool and error type."""
         error_lower = str(error).lower()
+        
+        # Timeout errors
+        if "timeout" in error_lower:
+            return {
+                "tool": "think",
+                "args": {"thought": f"Tool '{tool_name}' timed out. Operation took too long. May need to try a simpler approach or break down the task."}
+            }
         
         # File-related errors
         if tool_name in ["file_write", "file_read", "open_file"]:
@@ -121,10 +140,10 @@ class Executor:
         
         # Network-related errors
         elif tool_name in ["web_search", "web_browse"]:
-            if "timeout" in error_lower or "connection" in error_lower:
+            if "connection" in error_lower:
                 return {
                     "tool": "think",
-                    "args": {"thought": f"Network error. Connection failed or timed out. May need to retry or check connectivity."}
+                    "args": {"thought": f"Network error. Connection failed. May need to retry or check connectivity."}
                 }
         
         # Generic fallback
@@ -137,8 +156,18 @@ class Executor:
         self,
         step: str,
         working_memory: WorkingMemory,
+        timeout: float = 30.0
     ) -> dict[str, Any]:
-        """Execute a single plan step — calls REAL tools."""
+        """Execute a single plan step — calls REAL tools.
+        
+        Args:
+            step: The step to execute
+            working_memory: Working memory instance
+            timeout: Maximum time in seconds for tool execution (default: 30)
+            
+        Raises:
+            TimeoutError: If tool execution exceeds the timeout limit
+        """
         available_tools = []
         if self.tool_registry:
             available_tools = self.tool_registry.list_tools()
@@ -210,15 +239,30 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                     self._notify(f"  [exec] {tool_name}({args_preview})")
                     try:
                         clean_args = {k: v for k, v in args.items() if v is not None}
-                        # Execute tool with retry logic
-                        result = self._execute_with_retry(
-                            self.tool_registry.call,
-                            tool_name,
-                            **clean_args
+                        # Execute tool with retry logic and timeout
+                        result = self._execute_with_timeout(
+                            lambda: self._execute_with_retry(
+                                self.tool_registry.call,
+                                tool_name,
+                                **clean_args
+                            ),
+                            timeout
                         )
                         self._notify(f"    -> {str(result)[:150]}")
                         last_result = result
                         all_results.append(str(result))
+                    except TimeoutError as timeout_err:
+                        self._notify(f"    -> TIMEOUT: {timeout_err}")
+                        # Try fallback strategy for timeout
+                        fallback = self._get_fallback_strategy(tool_name, str(timeout_err))
+                        self._notify(f"  [fallback] {fallback['tool']}: {fallback['args'].get('thought', '')[:100]}")
+                        
+                        # Execute fallback
+                        if fallback["tool"] == "think":
+                            all_results.append(fallback["args"]["thought"])
+                        else:
+                            # Don't retry with timeout for fallback
+                            return {"success": False, "tool": tool_name, "error": str(timeout_err)}
                     except Exception as tool_err:
                         self._notify(f"    -> ERROR: {tool_err}")
                         # Try fallback strategy
