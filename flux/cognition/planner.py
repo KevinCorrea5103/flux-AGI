@@ -6,13 +6,14 @@ goal and breaks it into concrete, ordered steps.
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from flux.llm.client import FluxLLM
 from flux.memory.working import WorkingMemory
 
 
-PLANNER_SYSTEM = """You are the planning module of Flux, an autonomous AGI on macOS.
+_PLANNER_SYSTEM_BASE = """You are the planning module of Flux, an autonomous AGI on macOS.
 Decompose the goal into concrete steps that USE REAL TOOLS.
 
 CRITICAL RULES:
@@ -31,11 +32,62 @@ applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
 Return ONLY a JSON array of step strings. No markdown. No explanation."""
 
 
+@functools.lru_cache(maxsize=32)
+def _build_system_prompt(tools_key: tuple[str, ...] | None) -> str:
+    """Build and cache the system prompt for a given set of available tools.
+
+    Parameters
+    ----------
+    tools_key:
+        A *tuple* of tool names (hashable so it works as an lru_cache key),
+        or ``None`` to use the default tool list baked into the base prompt.
+    """
+    if tools_key is None:
+        return _PLANNER_SYSTEM_BASE
+
+    tools_csv = ", ".join(tools_key)
+    # Replace the hard-coded tool list with the caller-supplied one.
+    base = _PLANNER_SYSTEM_BASE
+    # Find the "Available tools: …" line and replace it.
+    marker = "Available tools: "
+    idx = base.find(marker)
+    if idx == -1:
+        # Marker not found — just append
+        return base + f"\n\nAvailable tools: {tools_csv}"
+
+    # Everything before the marker + new tool list + everything after the
+    # original line (which ends at the next newline).
+    before = base[:idx + len(marker)]
+    after_newline = base.find("\n", idx)
+    after = base[after_newline:] if after_newline != -1 else ""
+    return before + tools_csv + after
+
+
+# Keep the old module-level name around for any external consumers.
+PLANNER_SYSTEM = _PLANNER_SYSTEM_BASE
+
+
 class Planner:
     """Generates and revises plans for achieving goals."""
 
     def __init__(self, llm: FluxLLM):
         self.llm = llm
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _system_prompt(available_tools: list[str] | None) -> str:
+        """Return a (cached) system prompt appropriate for *available_tools*."""
+        tools_key: tuple[str, ...] | None = None
+        if available_tools:
+            tools_key = tuple(available_tools)
+        return _build_system_prompt(tools_key)
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def create_plan(
         self,
@@ -44,6 +96,8 @@ class Planner:
         available_tools: list[str] | None = None,
     ) -> list[str]:
         """Generate a plan for achieving a goal."""
+        system = self._system_prompt(available_tools)
+
         tools_info = ""
         if available_tools:
             tools_info = f"\nAvailable tools: {', '.join(available_tools)}"
@@ -59,7 +113,7 @@ class Planner:
         prompt += "\nReturn a JSON array of step strings."
 
         try:
-            steps = self.llm.extract_json(prompt, system=PLANNER_SYSTEM)
+            steps = self.llm.extract_json(prompt, system=system)
             if isinstance(steps, list) and all(isinstance(s, str) for s in steps):
                 return steps
         except Exception:
@@ -74,6 +128,8 @@ class Planner:
         failure_reason: str = "",
     ) -> list[str]:
         """Revise the remaining plan based on what happened so far."""
+        system = self._system_prompt(None)
+
         completed = working_memory.plan[:working_memory.current_step]
         remaining = working_memory.plan[working_memory.current_step:]
 
@@ -96,7 +152,7 @@ class Planner:
         )
 
         try:
-            new_steps = self.llm.extract_json(prompt, system=PLANNER_SYSTEM)
+            new_steps = self.llm.extract_json(prompt, system=system)
             if isinstance(new_steps, list):
                 return completed + [str(s) for s in new_steps]
         except Exception:
