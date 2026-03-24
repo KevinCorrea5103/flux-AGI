@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import time
+import threading
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 import anthropic
@@ -27,6 +29,106 @@ class LLMResponse:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
+class CircuitState(Enum):
+    CLOSED = "closed"        # Normal operation — requests pass through
+    OPEN = "open"            # Tripped — requests are immediately rejected
+    HALF_OPEN = "half_open"  # Testing — one request allowed to probe recovery
+
+
+class CircuitBreakerError(Exception):
+    """Raised when the circuit breaker is open and blocking calls."""
+    pass
+
+
+class CircuitBreaker:
+    """Tracks consecutive LLM call failures and trips open after a threshold.
+
+    States:
+        CLOSED   — Normal. Requests flow through. Failures are counted.
+        OPEN     — Tripped after `failure_threshold` consecutive failures.
+                   All calls immediately raise CircuitBreakerError.
+        HALF_OPEN — After `cooldown_seconds`, one probe request is allowed.
+                    If it succeeds the circuit closes; if it fails it re-opens.
+    """
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        cooldown_seconds: float = 60.0,
+    ):
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+
+        self._state = CircuitState.CLOSED
+        self._consecutive_failures = 0
+        self._last_failure_time: float | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def state(self) -> CircuitState:
+        """Return the current effective state, accounting for cooldown expiry."""
+        with self._lock:
+            return self._effective_state()
+
+    def _effective_state(self) -> CircuitState:
+        """Must be called while holding self._lock."""
+        if self._state == CircuitState.OPEN and self._last_failure_time is not None:
+            elapsed = time.monotonic() - self._last_failure_time
+            if elapsed >= self.cooldown_seconds:
+                self._state = CircuitState.HALF_OPEN
+        return self._state
+
+    @property
+    def consecutive_failures(self) -> int:
+        with self._lock:
+            return self._consecutive_failures
+
+    # ------------------------------------------------------------------
+    # Public API used by FluxLLM
+    # ------------------------------------------------------------------
+
+    def pre_call(self) -> None:
+        """Check whether the call is allowed. Raises CircuitBreakerError if not."""
+        with self._lock:
+            state = self._effective_state()
+            if state == CircuitState.OPEN:
+                remaining = 0.0
+                if self._last_failure_time is not None:
+                    remaining = max(
+                        0.0,
+                        self.cooldown_seconds - (time.monotonic() - self._last_failure_time),
+                    )
+                raise CircuitBreakerError(
+                    f"Circuit breaker is OPEN after {self._consecutive_failures} "
+                    f"consecutive failures. Retry in {remaining:.1f}s."
+                )
+            # CLOSED and HALF_OPEN both allow the call to proceed
+
+    def record_success(self) -> None:
+        """Record a successful call — resets the breaker to CLOSED."""
+        with self._lock:
+            self._consecutive_failures = 0
+            self._state = CircuitState.CLOSED
+
+    def record_failure(self) -> None:
+        """Record a failed call — may trip the breaker to OPEN."""
+        with self._lock:
+            self._consecutive_failures += 1
+            self._last_failure_time = time.monotonic()
+            if self._consecutive_failures >= self.failure_threshold:
+                self._state = CircuitState.OPEN
+            # If we were HALF_OPEN and the probe failed, re-open
+            if self._state == CircuitState.HALF_OPEN:
+                self._state = CircuitState.OPEN
+
+    def reset(self) -> None:
+        """Manually reset the circuit breaker to CLOSED."""
+        with self._lock:
+            self._consecutive_failures = 0
+            self._state = CircuitState.CLOSED
+            self._last_failure_time = None
+
+
 class FluxLLM:
     """Neural backbone for Flux — all LLM calls go through here."""
 
@@ -38,6 +140,8 @@ class FluxLLM:
         max_retries: int = 5,
         initial_retry_delay: float = 1.0,
         max_retry_delay: float = 60.0,
+        circuit_failure_threshold: int = 5,
+        circuit_cooldown_seconds: float = 60.0,
     ):
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
@@ -55,11 +159,17 @@ class FluxLLM:
         self._total_input_tokens = 0
         self._total_output_tokens = 0
 
+        # Circuit breaker protects against cascading failures
+        self.circuit_breaker = CircuitBreaker(
+            failure_threshold=circuit_failure_threshold,
+            cooldown_seconds=circuit_cooldown_seconds,
+        )
+
     def _retry_with_backoff(self, func, *args, **kwargs):
         """Execute a function with exponential backoff retry logic."""
         last_exception = None
         delay = self.initial_retry_delay
-        
+
         for attempt in range(self.max_retries):
             try:
                 return func(*args, **kwargs)
@@ -86,7 +196,7 @@ class FluxLLM:
             except Exception as e:
                 # For unexpected errors, don't retry
                 raise e
-        
+
         # If we've exhausted all retries, raise the last exception
         if last_exception:
             raise last_exception
@@ -102,6 +212,9 @@ class FluxLLM:
         tools: list[dict] | None = None,
     ) -> LLMResponse:
         """Core method — send a thought to the neural backbone and get a response."""
+        # Check circuit breaker before attempting the call
+        self.circuit_breaker.pre_call()
+
         messages = []
         if history:
             for msg in history:
@@ -119,7 +232,15 @@ class FluxLLM:
         if tools:
             kwargs["tools"] = tools
 
-        response = self._retry_with_backoff(self.client.messages.create, **kwargs)
+        try:
+            response = self._retry_with_backoff(self.client.messages.create, **kwargs)
+        except Exception:
+            # All retries exhausted — record failure in circuit breaker then re-raise
+            self.circuit_breaker.record_failure()
+            raise
+
+        # Successful API call — record success to reset the breaker
+        self.circuit_breaker.record_success()
 
         # Extract content
         text_content = ""
