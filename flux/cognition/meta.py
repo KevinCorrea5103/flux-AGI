@@ -2,11 +2,16 @@
 
 This is Flux's 'inner critic': it monitors performance, detects errors,
 evaluates confidence, and suggests strategy changes.
+
+Includes an EvolutionTracker that records before/after performance metrics
+for each improvement and stores evolution lineage as a scored DAG.
 """
 
 from __future__ import annotations
 
 import socket
+import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -32,6 +37,231 @@ class Reflection:
     suggested_strategy: str | None = None
 
 
+@dataclass
+class PerformanceSnapshot:
+    """A point-in-time capture of performance metrics."""
+    response_time: float  # seconds
+    error_rate: float  # 0.0 – 1.0
+    confidence_scores: dict[str, float]  # dimension → score
+    timestamp: float = field(default_factory=time.time)
+
+    @property
+    def aggregate_confidence(self) -> float:
+        """Mean of all confidence scores, or 0.0 if empty."""
+        if not self.confidence_scores:
+            return 0.0
+        return sum(self.confidence_scores.values()) / len(self.confidence_scores)
+
+
+@dataclass
+class FitnessDelta:
+    """Quantified change between two performance snapshots."""
+    response_time_delta: float  # negative is better (faster)
+    error_rate_delta: float  # negative is better (fewer errors)
+    confidence_delta: float  # positive is better
+    per_dimension: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def compound_score(self) -> float:
+        """Single scalar summarising the improvement.
+
+        Positive → net improvement, negative → regression.
+        Weights: confidence improvement is most valuable, then error-rate
+        reduction, then response-time reduction.
+        """
+        return (
+            self.confidence_delta * 0.5
+            + (-self.error_rate_delta) * 0.3
+            + (-self.response_time_delta) * 0.2
+        )
+
+    @property
+    def is_beneficial(self) -> bool:
+        return self.compound_score > 0.0
+
+
+@dataclass
+class EvolutionNode:
+    """A single node in the evolution DAG."""
+    node_id: str
+    description: str
+    dimension: str  # which aspect was targeted (e.g. "correctness")
+    before: PerformanceSnapshot
+    after: PerformanceSnapshot
+    fitness_delta: FitnessDelta
+    parent_ids: list[str] = field(default_factory=list)
+    child_ids: list[str] = field(default_factory=list)
+    timestamp: float = field(default_factory=time.time)
+    reverted: bool = False
+
+
+class EvolutionTracker:
+    """Records each improvement's before/after metrics and maintains a scored DAG.
+
+    The DAG allows the meta-cognition layer to:
+    * Recommend reverting harmful changes (negative fitness delta).
+    * Prioritise dimensions that yield the highest compound gains.
+    * Trace the full lineage of how the system evolved.
+    """
+
+    def __init__(self) -> None:
+        # node_id → EvolutionNode
+        self._nodes: dict[str, EvolutionNode] = {}
+        # Roots are nodes with no parents
+        self._root_ids: set[str] = set()
+
+    # ------------------------------------------------------------------
+    # Core helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def compute_fitness_delta(
+        before: PerformanceSnapshot,
+        after: PerformanceSnapshot,
+    ) -> FitnessDelta:
+        """Compute the fitness delta between two snapshots."""
+        per_dim: dict[str, float] = {}
+        all_dims = set(before.confidence_scores) | set(after.confidence_scores)
+        for dim in all_dims:
+            b = before.confidence_scores.get(dim, 0.0)
+            a = after.confidence_scores.get(dim, 0.0)
+            per_dim[dim] = a - b
+
+        return FitnessDelta(
+            response_time_delta=after.response_time - before.response_time,
+            error_rate_delta=after.error_rate - before.error_rate,
+            confidence_delta=after.aggregate_confidence - before.aggregate_confidence,
+            per_dimension=per_dim,
+        )
+
+    # ------------------------------------------------------------------
+    # DAG mutation
+    # ------------------------------------------------------------------
+
+    def record_improvement(
+        self,
+        description: str,
+        dimension: str,
+        before: PerformanceSnapshot,
+        after: PerformanceSnapshot,
+        parent_ids: list[str] | None = None,
+    ) -> EvolutionNode:
+        """Record an improvement attempt and insert it into the DAG."""
+        parent_ids = parent_ids or []
+        node_id = uuid.uuid4().hex[:12]
+        delta = self.compute_fitness_delta(before, after)
+
+        node = EvolutionNode(
+            node_id=node_id,
+            description=description,
+            dimension=dimension,
+            before=before,
+            after=after,
+            fitness_delta=delta,
+            parent_ids=list(parent_ids),
+        )
+
+        # Wire into DAG
+        for pid in parent_ids:
+            if pid in self._nodes:
+                self._nodes[pid].child_ids.append(node_id)
+
+        if not parent_ids:
+            self._root_ids.add(node_id)
+
+        self._nodes[node_id] = node
+        return node
+
+    def mark_reverted(self, node_id: str) -> None:
+        """Flag a node as reverted (harmful change rolled back)."""
+        if node_id in self._nodes:
+            self._nodes[node_id].reverted = True
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def get_node(self, node_id: str) -> EvolutionNode | None:
+        return self._nodes.get(node_id)
+
+    @property
+    def all_nodes(self) -> list[EvolutionNode]:
+        return list(self._nodes.values())
+
+    @property
+    def root_ids(self) -> set[str]:
+        return set(self._root_ids)
+
+    def harmful_changes(self) -> list[EvolutionNode]:
+        """Return nodes whose fitness delta is negative and not yet reverted."""
+        return [
+            n for n in self._nodes.values()
+            if not n.fitness_delta.is_beneficial and not n.reverted
+        ]
+
+    def recommend_reverts(self) -> list[EvolutionNode]:
+        """Alias for harmful_changes — nodes the meta-cognition layer should revert."""
+        return self.harmful_changes()
+
+    def best_dimensions(self, top_k: int = 5) -> list[tuple[str, float]]:
+        """Return dimensions ranked by cumulative compound gain.
+
+        Useful for prioritising which aspects to improve next.
+        """
+        dim_scores: dict[str, float] = {}
+        for node in self._nodes.values():
+            if node.reverted:
+                continue
+            for dim, delta in node.fitness_delta.per_dimension.items():
+                dim_scores[dim] = dim_scores.get(dim, 0.0) + delta
+        ranked = sorted(dim_scores.items(), key=lambda kv: kv[1], reverse=True)
+        return ranked[:top_k]
+
+    def lineage(self, node_id: str) -> list[EvolutionNode]:
+        """Walk ancestors back to roots, returning the path (root-first)."""
+        path: list[EvolutionNode] = []
+        visited: set[str] = set()
+        stack = [node_id]
+        while stack:
+            nid = stack.pop()
+            if nid in visited or nid not in self._nodes:
+                continue
+            visited.add(nid)
+            node = self._nodes[nid]
+            path.append(node)
+            stack.extend(node.parent_ids)
+        path.reverse()
+        return path
+
+    def descendants(self, node_id: str) -> list[EvolutionNode]:
+        """Return all descendants of a node (BFS)."""
+        result: list[EvolutionNode] = []
+        visited: set[str] = set()
+        queue = [node_id]
+        while queue:
+            nid = queue.pop(0)
+            if nid in visited or nid not in self._nodes:
+                continue
+            visited.add(nid)
+            node = self._nodes[nid]
+            if nid != node_id:
+                result.append(node)
+            queue.extend(node.child_ids)
+        return result
+
+    def cumulative_fitness(self) -> float:
+        """Sum of compound scores across all non-reverted nodes."""
+        return sum(
+            n.fitness_delta.compound_score
+            for n in self._nodes.values()
+            if not n.reverted
+        )
+
+    def reset(self) -> None:
+        self._nodes.clear()
+        self._root_ids.clear()
+
+
 # Exception types we consider "network/timeout/malformed" errors
 _NETWORK_AND_PARSE_ERRORS = (
     ConnectionError,
@@ -53,6 +283,7 @@ You monitor for:
 3. Strategy effectiveness
 4. Whether the current approach is likely to succeed
 5. Signs that the agent is stuck in a loop
+6. Evolution fitness — whether recent changes improved or degraded performance
 
 Be concise but precise. If something is wrong, say it clearly."""
 
@@ -76,11 +307,50 @@ class MetaCognition:
     1. Step evaluation — after each execution step
     2. Strategy evaluation — after multiple steps, should we change approach?
     3. Goal evaluation — is this goal achievable with current resources?
+
+    Also owns an EvolutionTracker that maintains a scored DAG of all
+    improvements, enabling data-driven decisions about what to keep,
+    revert, or prioritise.
     """
 
     def __init__(self, llm: FluxLLM):
         self.llm = llm
         self.reflection_history: list[Reflection] = []
+        self.evolution_tracker = EvolutionTracker()
+
+    # ------------------------------------------------------------------
+    # Snapshot helpers
+    # ------------------------------------------------------------------
+
+    def _snapshot_from_recent(self, window: int = 5) -> PerformanceSnapshot:
+        """Build a PerformanceSnapshot from the most recent reflections."""
+        recent = self.reflection_history[-window:] if self.reflection_history else []
+
+        # Aggregate scores across recent reflections
+        dim_totals: dict[str, float] = {}
+        dim_counts: dict[str, int] = {}
+        error_count = 0
+        for r in recent:
+            if r.confidence in (Confidence.LOW, Confidence.CRITICAL_FAILURE):
+                error_count += 1
+            for dim, score in r.scores.items():
+                dim_totals[dim] = dim_totals.get(dim, 0.0) + score
+                dim_counts[dim] = dim_counts.get(dim, 0) + 1
+
+        avg_scores = {
+            dim: dim_totals[dim] / dim_counts[dim] for dim in dim_totals
+        }
+        error_rate = error_count / max(len(recent), 1)
+
+        return PerformanceSnapshot(
+            response_time=0.0,  # filled in by caller if needed
+            error_rate=error_rate,
+            confidence_scores=avg_scores,
+        )
+
+    # ------------------------------------------------------------------
+    # Step evaluation
+    # ------------------------------------------------------------------
 
     def evaluate_step(
         self,
@@ -102,6 +372,10 @@ class MetaCognition:
             f"Result: {result}\n"
             f"Context:\n{context}"
         )
+
+        # Capture a before-snapshot so we can track evolution
+        before_snapshot = self._snapshot_from_recent()
+        step_start = time.monotonic()
 
         prompt = (
             f"Evaluate this execution step.\n\n"
@@ -153,80 +427,17 @@ class MetaCognition:
             return reflection
 
         self.reflection_history.append(reflection)
-        return reflection
 
-    def evaluate_strategy(self, working_memory: WorkingMemory) -> str | None:
-        """
-        Higher-level evaluation: should we change our overall approach?
-        Called after multiple steps or when confidence drops.
-        """
-        if len(self.reflection_history) < 2:
-            return None
-
-        recent = self.reflection_history[-5:]
-        low_confidence_count = sum(
-            1 for r in recent
-            if r.confidence in (Confidence.LOW, Confidence.CRITICAL_FAILURE)
+        # Record evolution: after-snapshot includes this new reflection
+        elapsed = time.monotonic() - step_start
+        after_snapshot = self._snapshot_from_recent()
+        after_snapshot = PerformanceSnapshot(
+            response_time=elapsed,
+            error_rate=after_snapshot.error_rate,
+            confidence_scores=after_snapshot.confidence_scores,
+            timestamp=after_snapshot.timestamp,
         )
 
-        # If most recent evaluations are low confidence, suggest change
-        if low_confidence_count >= 2:
-            history_text = "\n".join(
-                f"- [{r.confidence.value}] {r.analysis}" for r in recent
-            )
-            prompt = (
-                f"The agent has been struggling. Recent evaluations:\n\n"
-                f"{history_text}\n\n"
-                f"Current goal: {working_memory.goal}\n"
-                f"Current strategy: {working_memory.strategy}\n\n"
-                f"Suggest a fundamentally different approach. "
-                f"Be specific and actionable. Return a plain text strategy."
-            )
-            try:
-                response = self.llm.think(prompt, system=META_SYSTEM, temperature=0.8)
-                return response.content.strip()
-            except _NETWORK_AND_PARSE_ERRORS as exc:
-                # Record the failure as a reflection so should_stop can detect repeated issues
-                reflection = _safe_failure_reflection(
-                    f"llm.think failed during evaluate_strategy: {type(exc).__name__}: {exc}"
-                )
-                self.reflection_history.append(reflection)
-                return None
-            except Exception as exc:
-                reflection = _safe_failure_reflection(
-                    f"llm.think failed during evaluate_strategy: unexpected error: {type(exc).__name__}: {exc}"
-                )
-                self.reflection_history.append(reflection)
-                return None
-
-        return None
-
-    def should_stop(self, working_memory: WorkingMemory) -> tuple[bool, str]:
-        """Determine if the agent should stop — either success or giving up."""
-        if not self.reflection_history:
-            return False, ""
-
-        recent = self.reflection_history[-3:]
-
-        # Check for repeated critical failures
-        critical_count = sum(
-            1 for r in recent if r.confidence == Confidence.CRITICAL_FAILURE
-        )
-        if critical_count >= 2:
-            return True, "Repeated critical failures — stopping to avoid wasting resources."
-
-        # Check for being stuck in a loop
-        if len(self.reflection_history) >= 6:
-            analyses = [r.analysis for r in self.reflection_history[-6:]]
-            unique = set(analyses)
-            if len(unique) <= 2:
-                return True, "Stuck in a loop — repeating the same evaluations."
-
-        return False, ""
-
-    def get_confidence_trend(self) -> list[str]:
-        """Get recent confidence levels for display."""
-        return [r.confidence.value for r in self.reflection_history[-10:]]
-
-    def reset(self) -> None:
-        self.reflection_history.clear()
+        # Determine the dominant dimension that changed most
+        delta = EvolutionTracker.compute_fitness_delta(before_snapshot, after_snapshot)
+        best_dim = max(delta.per_dimension, key=lambda d: abs(delta.per_dimension[d]), default="general")
