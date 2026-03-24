@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import traceback
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
@@ -78,6 +81,90 @@ class LLMCallError(Exception):
         self.attempts = attempts
         self.last_exception = last_exception
         super().__init__(message)
+
+
+class LRUCache:
+    """Thread-safe LRU cache with a configurable maximum size.
+    
+    Uses an OrderedDict to maintain insertion/access order and evicts
+    the least-recently-used entry when the cache exceeds max_size.
+    """
+
+    def __init__(self, max_size: int = 128):
+        self._cache: OrderedDict[str, str] = OrderedDict()
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: str) -> Optional[str]:
+        """Retrieve a value from the cache, moving it to the end (most recent).
+        
+        Returns None if the key is not found.
+        """
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                self._hits += 1
+                return self._cache[key]
+            self._misses += 1
+            return None
+
+    def put(self, key: str, value: str) -> None:
+        """Insert or update a value in the cache, evicting LRU if necessary."""
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                self._cache[key] = value
+            else:
+                self._cache[key] = value
+                if len(self._cache) > self._max_size:
+                    self._cache.popitem(last=False)
+
+    def clear(self) -> None:
+        """Clear all entries from the cache."""
+        with self._lock:
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        """Return cache hit/miss statistics."""
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": len(self._cache),
+                "max_size": self._max_size,
+            }
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return (
+                f"LRUCache(size={len(self._cache)}, max_size={self._max_size}, "
+                f"hits={self._hits}, misses={self._misses})"
+            )
+
+
+def _compute_cache_key(messages: list) -> str:
+    """Compute a deterministic hash key for a list of LLM messages.
+    
+    Serializes the messages to a canonical JSON string and returns
+    the SHA-256 hex digest. This ensures that identical prompts
+    (same system message, same user content, same tool list) produce
+    the same cache key.
+    """
+    try:
+        canonical = json.dumps(messages, sort_keys=True, ensure_ascii=True, default=str)
+    except (TypeError, ValueError):
+        # Fallback: use repr if JSON serialization fails
+        canonical = repr(messages)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _is_llm_retryable(exc: BaseException) -> bool:
@@ -419,6 +506,10 @@ class Executor:
         self.llm_initial_backoff = 1.0  # seconds
         self.llm_backoff_multiplier = 2.0
         
+        # LLM response cache — avoids duplicate API calls for identical prompts
+        self._llm_cache = LRUCache(max_size=128)
+        self._llm_cache_enabled = True  # Can be toggled off if needed
+        
         # Configurable timeouts per tool type (in seconds)
         self.tool_timeouts: Dict[str, float] = {
             # File operations - usually fast
@@ -445,6 +536,16 @@ class Executor:
     def registry(self) -> ToolRegistry:
         """Access the tool registry for registering/querying tools."""
         return self._registry
+
+    @property
+    def llm_cache(self) -> LRUCache:
+        """Access the LLM response cache for inspection or management."""
+        return self._llm_cache
+
+    def clear_llm_cache(self) -> None:
+        """Clear the LLM response cache."""
+        self._llm_cache.clear()
+        logger.debug("LLM response cache cleared")
 
     def _resolve_tool(self, tool_name: str) -> Optional[Callable]:
         """Resolve a tool name to its callable function.
@@ -514,12 +615,15 @@ class Executor:
         return raw_response.strip()
 
     def _llm_call_with_retry(self, messages: list, purpose: str = "LLM call") -> str:
-        """Execute an LLM call with retry logic for network/timeout/rate-limit errors.
+        """Execute an LLM call with caching and retry logic.
         
-        Retries up to self.llm_max_retries times with exponential backoff when
-        encountering transient/retryable exceptions (network errors, timeouts,
-        rate limits). Logs each retry attempt. Raises LLMCallError with a clear
-        message after all retries are exhausted.
+        First checks the in-memory LRU cache for an identical prompt (same
+        messages). If a cached response exists, it is returned immediately
+        without making an API call, saving tokens and latency.
+        
+        On cache miss, retries up to self.llm_max_retries times with exponential
+        backoff when encountering transient/retryable exceptions (network errors,
+        timeouts, rate limits). Successful responses are stored in the cache.
         
         Args:
             messages: The message list to send to the LLM.
@@ -532,12 +636,33 @@ class Executor:
             LLMCallError: After all retry attempts are exhausted for retryable errors.
             Exception: Immediately for non-retryable errors.
         """
+        # Check cache first
+        cache_key = None
+        if self._llm_cache_enabled:
+            cache_key = _compute_cache_key(messages)
+            cached_response = self._llm_cache.get(cache_key)
+            if cached_response is not None:
+                logger.debug(
+                    "LLM cache hit for '%s' (key=%s...)", purpose, cache_key[:12]
+                )
+                self._notify(f"  [cache-hit] Using cached LLM response for {purpose}")
+                return cached_response
+        
         last_exception: Optional[BaseException] = None
         backoff = self.llm_initial_backoff
         
         for attempt in range(1, self.llm_max_retries + 1):
             try:
                 response = self.llm.chat(messages)
+                
+                # Store successful response in cache
+                if self._llm_cache_enabled and cache_key is not None:
+                    self._llm_cache.put(cache_key, response)
+                    logger.debug(
+                        "LLM response cached for '%s' (key=%s...)",
+                        purpose, cache_key[:12]
+                    )
+                
                 return response
             except Exception as e:
                 last_exception = e
