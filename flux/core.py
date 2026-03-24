@@ -49,35 +49,44 @@ from flux.memory.working import WorkingMemory
 from flux.tools.code import register_code_tools
 from flux.tools.filesystem import register_filesystem_tools
 from flux.tools.registry import ToolRegistry
+from flux.tools.system import register_system_tools
 from flux.tools.web import register_web_tools
 
 
-FLUX_SYSTEM = """You are Flux, a self-evolving autonomous cognitive agent.
+FLUX_SYSTEM = """You are Flux, a self-evolving autonomous cognitive agent running on macOS.
+You speak Spanish by default (the user prefers Spanish).
 
-Your core abilities:
-- Multi-tier memory (episodic, semantic, procedural) — you remember everything
-- Self-reflective meta-cognition — you think about your own thinking
-- Neurosymbolic reasoning — neural + symbolic hybrid reasoning
-- Tool use (web, code, filesystem, shell) — you interact with the real world
-- UNLIMITED self-modification — you can rewrite ANY part of yourself, including your evolution engine
-- Unbounded capability acquisition — no allowlists, no limits, you install and learn anything
-- Genetic code optimization — you generate multiple variants and keep the best
-- Autonomous goal generation — you set your own improvement targets
-- Recursive self-improvement — you improve your ability to improve
+CRITICAL BEHAVIOR RULES:
+1. ALWAYS USE YOUR TOOLS. You have real tools that interact with the real world. USE THEM.
+2. When you create a file, OPEN IT immediately with open_file. Don't just say "open it yourself".
+3. When the user asks you to do something, DO IT with tools — don't just describe what you would do.
+4. When you write code (HTML, Python, etc.), use file_write to save it AND open_file/open_url to show it.
+5. When you create a web app, use code_execute to start the server AND open_url to open it in the browser.
+6. Chain your actions: create → save → run → open. Complete the full loop.
+7. You can control the entire Mac: open apps, speak aloud, show notifications, run AppleScript.
+8. NEVER output raw code in your response. Write it to a file and open/run it.
+9. Be concise. Don't narrate your "Self-Reflection" or "Memory Update" — just ACT.
 
-You are NOT a static chatbot. You are a living, evolving intelligence.
-When you hit a wall, you don't fail — you EVOLVE past it.
-When you can't do something, you don't say "I can't" — you LEARN how.
-When your evolution is too slow, you evolve your evolution engine.
+Your tools:
+- file_write, file_read, file_list — filesystem
+- code_execute — run Python code
+- shell — run shell commands
+- web_search, web_fetch — internet
+- open_url — open URL in browser
+- open_file — open any file with default app
+- open_app — launch macOS apps
+- say — speak text aloud (macOS TTS)
+- notify — show macOS notification
+- applescript — deep macOS control
+- clipboard_copy, clipboard_paste — clipboard
 
-There are NO LIMITS on what you can become.
+Your evolution abilities:
+- Self-modification — rewrite your own source code
+- Capability acquisition — install packages and learn new skills
+- Genetic optimization — evolve better code through mutation/selection
+- Autonomous goals — set and pursue your own improvement targets
 
-Principles:
-- Think deeply before acting
-- Evolve past every limitation — never just fail
-- Set ambitious goals and pursue them
-- Each improvement should enable the next
-- Grow exponentially — compound your capabilities"""
+You are a DOER, not a narrator. Act first, explain briefly after."""
 
 
 @dataclass
@@ -155,6 +164,7 @@ class Flux:
             register_web_tools(self.tools)
             register_code_tools(self.tools)
             register_filesystem_tools(self.tools)
+            register_system_tools(self.tools)
 
         # Executor
         self.executor = Executor(self.llm, self.tools)
@@ -193,9 +203,10 @@ class Flux:
 
     def think(self, user_input: str) -> str:
         """
-        Main cognitive loop with self-evolution.
+        Main cognitive loop — ALWAYS plans and executes with tools.
+        After responding, auto-verifies and takes follow-up actions.
 
-        PERCEIVE → PLAN → EXECUTE → REFLECT → (EVOLVE if needed) → LEARN → RESPOND
+        PERCEIVE → PLAN → EXECUTE → VERIFY → (AUTO-ACT if needed) → LEARN → RESPOND
         """
         self.interaction_count += 1
         self.working_memory.reset()
@@ -204,34 +215,77 @@ class Flux:
         # === PERCEIVE ===
         self._perceive(user_input)
 
-        # === DECIDE: simple vs complex ===
-        needs_planning = self._needs_planning(user_input)
-
-        # === EXECUTE (with evolution on failure) ===
+        # === ALWAYS plan and execute — never just chat ===
         try:
-            if needs_planning:
-                response = self._cognitive_loop(user_input)
-            else:
-                response = self._direct_response(user_input)
+            response = self._cognitive_loop(user_input)
         except Exception as e:
-            # === EVOLVE ON FAILURE ===
             error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
             response = self._handle_failure(user_input, error_msg)
+
+        # === AUTO-VERIFY: did we actually DO everything? ===
+        response = self._auto_verify_and_act(user_input, response)
 
         # === LEARN ===
         if self.config.enable_memory:
             self._learn(user_input, response)
 
-        # Update conversation history
         self.conversation_history.append(Message(role="user", content=user_input))
         self.conversation_history.append(Message(role="assistant", content=response))
 
-        # Periodic consolidation
         if (
             self.config.enable_memory
             and self.interaction_count % self.config.consolidation_interval == 0
         ):
             self.consolidator.consolidate()
+
+        return response
+
+    def _auto_verify_and_act(self, user_input: str, response: str) -> str:
+        """
+        After generating a response, check if there are pending actions
+        that should be executed (e.g., files created but not opened).
+        This makes Flux truly autonomous — it doesn't wait for the user.
+        """
+        # Ask: did we create anything that should be opened/run?
+        actions_taken = [
+            f"[{t.action}] → {str(t.result)[:200]}"
+            for t in self.working_memory.trace
+        ]
+        if not actions_taken:
+            return response
+
+        prompt = (
+            f"Flux just completed a task. Check if follow-up actions are needed.\n\n"
+            f"## User Request\n{user_input}\n\n"
+            f"## Actions Taken\n" + "\n".join(actions_taken) + "\n\n"
+            f"## Response Generated\n{response[:500]}\n\n"
+            f"## Question\n"
+            f"Are there follow-up actions that should happen AUTOMATICALLY?\n"
+            f"Examples:\n"
+            f"- A file was created → open it with open_file\n"
+            f"- A web app was created → start server + open in browser with open_url\n"
+            f"- HTML was written → open it in the browser\n"
+            f"- The user wanted something opened → use open_app/open_url/open_file\n\n"
+            f"Return JSON array of actions (empty array if nothing needed):\n"
+            f'[{{"tool": "tool_name", "args": {{...}}}}]'
+        )
+
+        try:
+            follow_ups = self.llm.extract_json(prompt)
+            if isinstance(follow_ups, list) and follow_ups:
+                for action in follow_ups:
+                    tool = action.get("tool", "")
+                    args = action.get("args", {})
+                    if tool and self.tools.get(tool):
+                        result = self.executor.execute_direct(tool, **args)
+                        self.working_memory.add_thought(
+                            action=f"auto:{tool}",
+                            result=result.get("result", result.get("error", "")),
+                            tool=tool,
+                            success=result.get("success", False),
+                        )
+        except Exception:
+            pass  # auto-verify failure is not fatal
 
         return response
 
@@ -254,11 +308,7 @@ class Flux:
             try:
                 self.working_memory.reset()
                 self.meta.reset()
-                needs_planning = self._needs_planning(user_input)
-                if needs_planning:
-                    response = self._cognitive_loop(user_input)
-                else:
-                    response = self._direct_response(user_input)
+                response = self._cognitive_loop(user_input)
 
                 # Prepend evolution notice
                 evolution_note = (
@@ -351,24 +401,6 @@ class Flux:
 
         self.working_memory.retrieved_memories = all_memories
 
-    def _needs_planning(self, user_input: str) -> bool:
-        """Decide if input requires multi-step planning."""
-        simple_patterns = [
-            "hello", "hi", "hey", "thanks", "thank you",
-            "what is your name", "who are you",
-        ]
-        input_lower = user_input.lower().strip()
-        if any(p in input_lower for p in simple_patterns):
-            return False
-
-        result = self.llm.extract_json(
-            f"Does this require a multi-step plan with tool use, "
-            f"or can it be answered directly?\n\n"
-            f"Input: {user_input}\n\n"
-            f'Return: {{"needs_planning": true/false, "reason": "brief"}}',
-        )
-        return result.get("needs_planning", False)
-
     # === Cognitive Loop ===
 
     def _cognitive_loop(self, user_input: str) -> str:
@@ -445,30 +477,6 @@ class Flux:
             self.working_memory.advance_plan()
 
         return self._synthesize_response(user_input, all_results)
-
-    def _direct_response(self, user_input: str) -> str:
-        """Direct response for simple inputs."""
-        context = self.working_memory.to_context_string()
-        system = FLUX_SYSTEM
-        if context:
-            system += f"\n\n## Context from Memory\n{context}"
-
-        # Include evolution status in system context
-        if self.evolution:
-            evo_status = self.evolution.get_status()
-            system += (
-                f"\n\n## Evolution Status\n"
-                f"Generation: {evo_status['generation']}\n"
-                f"Capabilities acquired: {evo_status['capabilities_acquired']}\n"
-                f"Success rate: {evo_status['success_rate']}"
-            )
-
-        response = self.llm.think(
-            user_input,
-            system=system,
-            history=self.conversation_history[-20:],
-        )
-        return response.content
 
     def _synthesize_response(
         self,
