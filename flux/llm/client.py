@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import anthropic
+from anthropic import APIError, APITimeoutError, RateLimitError
 
 
 @dataclass
@@ -33,6 +35,9 @@ class FluxLLM:
         model: str = "claude-sonnet-4-20250514",
         max_tokens: int = 4096,
         temperature: float = 0.7,
+        max_retries: int = 5,
+        initial_retry_delay: float = 1.0,
+        max_retry_delay: float = 60.0,
     ):
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
@@ -44,8 +49,47 @@ class FluxLLM:
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.max_retries = max_retries
+        self.initial_retry_delay = initial_retry_delay
+        self.max_retry_delay = max_retry_delay
         self._total_input_tokens = 0
         self._total_output_tokens = 0
+
+    def _retry_with_backoff(self, func, *args, **kwargs):
+        """Execute a function with exponential backoff retry logic."""
+        last_exception = None
+        delay = self.initial_retry_delay
+        
+        for attempt in range(self.max_retries):
+            try:
+                return func(*args, **kwargs)
+            except RateLimitError as e:
+                last_exception = e
+                if attempt < self.max_retries - 1:
+                    # Use retry-after header if available, otherwise exponential backoff
+                    retry_after = getattr(e.response.headers, 'retry-after', None)
+                    if retry_after:
+                        sleep_time = float(retry_after)
+                    else:
+                        sleep_time = min(delay, self.max_retry_delay)
+                    print(f"Rate limit hit. Retrying in {sleep_time:.1f}s... (attempt {attempt + 1}/{self.max_retries})")
+                    time.sleep(sleep_time)
+                    delay *= 2  # Exponential backoff
+            except (APITimeoutError, APIError) as e:
+                last_exception = e
+                if attempt < self.max_retries - 1:
+                    sleep_time = min(delay, self.max_retry_delay)
+                    error_type = type(e).__name__
+                    print(f"{error_type} occurred. Retrying in {sleep_time:.1f}s... (attempt {attempt + 1}/{self.max_retries})")
+                    time.sleep(sleep_time)
+                    delay *= 2  # Exponential backoff
+            except Exception as e:
+                # For unexpected errors, don't retry
+                raise e
+        
+        # If we've exhausted all retries, raise the last exception
+        if last_exception:
+            raise last_exception
 
     def think(
         self,
@@ -75,7 +119,7 @@ class FluxLLM:
         if tools:
             kwargs["tools"] = tools
 
-        response = self.client.messages.create(**kwargs)
+        response = self._retry_with_backoff(self.client.messages.create, **kwargs)
 
         # Extract content
         text_content = ""
