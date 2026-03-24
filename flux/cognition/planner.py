@@ -2,6 +2,12 @@
 
 The planner is the 'prefrontal cortex' of Flux: it takes a high-level
 goal and breaks it into concrete, ordered steps.
+
+Uses a two-phase planning approach:
+1. Chain-of-thought analysis: identify dependencies, failure points,
+   resource requirements, and ordering constraints.
+2. Concrete plan generation: use the analysis as context to produce
+   the step-by-step plan.
 """
 
 from __future__ import annotations
@@ -48,6 +54,26 @@ Example:
 
 No markdown. No explanation. Just the JSON array."""
 
+_COT_ANALYSIS_SYSTEM = """You are the analytical reasoning module of Flux, an autonomous AGI on macOS.
+Your job is to think deeply about a goal BEFORE creating a plan. You do NOT create the plan itself.
+
+Analyze the goal and produce a structured chain-of-thought covering:
+
+1. **Goal Decomposition**: Break down what the goal actually requires. What are the sub-tasks?
+2. **Dependencies**: What depends on what? What must happen before other things can happen?
+3. **Resource Requirements**: What files, tools, APIs, or system resources are needed?
+4. **Potential Failure Points**: What could go wrong at each stage? What are the risks?
+5. **Ordering Constraints**: What is the optimal order of operations and why?
+6. **Tool Selection**: Which specific tools from the available set are best suited for each sub-task?
+7. **Verification Strategy**: How can we confirm each sub-task succeeded?
+
+Available tools: file_write, file_read, file_list, code_execute, shell,
+web_search, web_fetch, open_url, open_file, open_app, say, notify,
+applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
+
+Be thorough but concise. Focus on actionable insights that will help create a better plan.
+Write your analysis as plain text (no JSON). This analysis will be fed into the planning phase."""
+
 
 @functools.lru_cache(maxsize=32)
 def _build_system_prompt(tools_key: tuple[str, ...] | None) -> str:
@@ -74,6 +100,25 @@ def _build_system_prompt(tools_key: tuple[str, ...] | None) -> str:
 
     # Everything before the marker + new tool list + everything after the
     # original line (which ends at the next newline).
+    before = base[:idx + len(marker)]
+    after_newline = base.find("\n", idx)
+    after = base[after_newline:] if after_newline != -1 else ""
+    return before + tools_csv + after
+
+
+@functools.lru_cache(maxsize=32)
+def _build_cot_system_prompt(tools_key: tuple[str, ...] | None) -> str:
+    """Build and cache the chain-of-thought system prompt for a given set of tools."""
+    if tools_key is None:
+        return _COT_ANALYSIS_SYSTEM
+
+    tools_csv = ", ".join(tools_key)
+    base = _COT_ANALYSIS_SYSTEM
+    marker = "Available tools: "
+    idx = base.find(marker)
+    if idx == -1:
+        return base + f"\n\nAvailable tools: {tools_csv}"
+
     before = base[:idx + len(marker)]
     after_newline = base.find("\n", idx)
     after = base[after_newline:] if after_newline != -1 else ""
@@ -431,10 +476,16 @@ def _safe_parse_llm_plan(
 
 
 class Planner:
-    """Generates and revises plans for achieving goals."""
+    """Generates and revises plans for achieving goals.
 
-    def __init__(self, llm: FluxLLM):
+    Uses a two-phase approach:
+    1. Chain-of-thought analysis phase: reason about the problem
+    2. Plan generation phase: produce concrete steps informed by the analysis
+    """
+
+    def __init__(self, llm: FluxLLM, *, enable_cot: bool = True):
         self.llm = llm
+        self.enable_cot = enable_cot
 
     # ------------------------------------------------------------------
     # Helpers
@@ -447,6 +498,153 @@ class Planner:
         if available_tools:
             tools_key = tuple(available_tools)
         return _build_system_prompt(tools_key)
+
+    @staticmethod
+    def _cot_system_prompt(available_tools: list[str] | None) -> str:
+        """Return a (cached) chain-of-thought system prompt for *available_tools*."""
+        tools_key: tuple[str, ...] | None = None
+        if available_tools:
+            tools_key = tuple(available_tools)
+        return _build_cot_system_prompt(tools_key)
+
+    def _generate_cot_analysis(
+        self,
+        goal: str,
+        context: str = "",
+        available_tools: list[str] | None = None,
+    ) -> str:
+        """Phase 1: Generate a chain-of-thought analysis of the goal.
+
+        This prompts the LLM to reason about dependencies, failure points,
+        resource requirements, and ordering constraints WITHOUT producing
+        the actual plan. The output is plain text reasoning.
+
+        Parameters
+        ----------
+        goal:
+            The high-level goal to analyze.
+        context:
+            Optional additional context.
+        available_tools:
+            Optional list of available tool names.
+
+        Returns
+        -------
+        str
+            The chain-of-thought analysis text, or an empty string if
+            the analysis fails (plan generation will proceed without it).
+        """
+        cot_system = self._cot_system_prompt(available_tools)
+
+        tools_info = ""
+        if available_tools:
+            tools_info = f"\nAvailable tools: {', '.join(available_tools)}"
+
+        cot_prompt = (
+            f"Analyze the following goal before we create an execution plan.\n\n"
+            f"## Goal\n{goal}\n"
+            f"{tools_info}\n"
+        )
+        if context:
+            cot_prompt += f"\n## Context\n{context}\n"
+
+        cot_prompt += (
+            "\nProvide a thorough chain-of-thought analysis covering:\n"
+            "1. Goal decomposition — what sub-tasks are needed?\n"
+            "2. Dependencies — what depends on what?\n"
+            "3. Resource requirements — what files, tools, APIs are needed?\n"
+            "4. Potential failure points — what could go wrong?\n"
+            "5. Ordering constraints — what is the optimal sequence?\n"
+            "6. Tool selection — which specific tools are best for each sub-task?\n"
+            "7. Verification strategy — how to confirm each sub-task succeeded?\n"
+            "\nWrite your analysis as plain text. Do NOT produce a plan or JSON."
+        )
+
+        try:
+            analysis = self.llm.chat(cot_prompt, system=cot_system)
+            if isinstance(analysis, str) and analysis.strip():
+                logger.debug(
+                    "Chain-of-thought analysis generated (%d chars).",
+                    len(analysis),
+                )
+                return analysis.strip()
+            logger.warning("Chain-of-thought analysis returned empty response.")
+            return ""
+        except Exception as exc:
+            logger.warning(
+                "Chain-of-thought analysis failed: %s (%s). "
+                "Proceeding without analysis.",
+                exc,
+                type(exc).__name__,
+            )
+            return ""
+
+    def _generate_cot_analysis_for_revision(
+        self,
+        working_memory: WorkingMemory,
+        failure_reason: str = "",
+    ) -> str:
+        """Phase 1 for revision: Analyze what went wrong and how to fix it.
+
+        Parameters
+        ----------
+        working_memory:
+            The current working memory with goal, plan, and progress.
+        failure_reason:
+            Description of what went wrong.
+
+        Returns
+        -------
+        str
+            The chain-of-thought analysis text for revision.
+        """
+        cot_system = self._cot_system_prompt(None)
+
+        completed = working_memory.plan[:working_memory.current_step]
+        remaining = working_memory.plan[working_memory.current_step:]
+
+        cot_prompt = (
+            f"Analyze a plan revision scenario before we create the revised plan.\n\n"
+            f"## Goal\n{working_memory.goal}\n\n"
+            f"## Completed Steps\n"
+            + "\n".join(f"- [done] {s}" for s in completed)
+            + f"\n\n## Remaining Steps (current plan)\n"
+            + "\n".join(f"- {s}" for s in remaining)
+        )
+        if failure_reason:
+            cot_prompt += f"\n\n## Problem Encountered\n{failure_reason}"
+        if working_memory.strategy != "default":
+            cot_prompt += f"\n\n## Strategy Hint\n{working_memory.strategy}"
+
+        cot_prompt += (
+            "\n\nAnalyze this situation:\n"
+            "1. What was accomplished so far?\n"
+            "2. What went wrong and why?\n"
+            "3. What dependencies or assumptions were violated?\n"
+            "4. What alternative approaches could work?\n"
+            "5. What ordering changes are needed?\n"
+            "6. How can we avoid the same failure again?\n"
+            "\nWrite your analysis as plain text. Do NOT produce a plan or JSON."
+        )
+
+        try:
+            analysis = self.llm.chat(cot_prompt, system=cot_system)
+            if isinstance(analysis, str) and analysis.strip():
+                logger.debug(
+                    "Revision chain-of-thought analysis generated (%d chars).",
+                    len(analysis),
+                )
+                return analysis.strip()
+            logger.warning("Revision chain-of-thought analysis returned empty.")
+            return ""
+        except Exception as exc:
+            logger.warning(
+                "Revision chain-of-thought analysis failed: %s (%s). "
+                "Proceeding without analysis.",
+                exc,
+                type(exc).__name__,
+            )
+            return ""
 
     def _call_llm_for_plan(
         self,
@@ -520,9 +718,22 @@ class Planner:
         context: str = "",
         available_tools: list[str] | None = None,
     ) -> list[PlanStep]:
-        """Generate a structured plan with dependency and verification info."""
+        """Generate a structured plan with dependency and verification info.
+
+        Uses a two-phase approach when ``enable_cot`` is True:
+        1. Chain-of-thought analysis: reason about the problem
+        2. Plan generation: produce concrete steps informed by the analysis
+        """
         system = self._system_prompt(available_tools)
 
+        # Phase 1: Chain-of-thought analysis
+        cot_analysis = ""
+        if self.enable_cot:
+            cot_analysis = self._generate_cot_analysis(
+                goal, context, available_tools
+            )
+
+        # Phase 2: Generate the concrete plan, using CoT as context
         tools_info = ""
         if available_tools:
             tools_info = f"\nAvailable tools: {', '.join(available_tools)}"
@@ -534,6 +745,12 @@ class Planner:
         )
         if context:
             prompt += f"\n## Context\n{context}\n"
+
+        if cot_analysis:
+            prompt += (
+                f"\n## Pre-Analysis (use this reasoning to inform your plan)\n"
+                f"{cot_analysis}\n"
+            )
 
         prompt += (
             "\nReturn a JSON array of step objects, each with 'step', "
@@ -581,12 +798,25 @@ class Planner:
         working_memory: WorkingMemory,
         failure_reason: str = "",
     ) -> list[PlanStep]:
-        """Revise the remaining plan, returning structured PlanStep objects."""
+        """Revise the remaining plan, returning structured PlanStep objects.
+
+        Uses a two-phase approach when ``enable_cot`` is True:
+        1. Chain-of-thought analysis of what went wrong
+        2. Revised plan generation informed by the analysis
+        """
         system = self._system_prompt(None)
 
         completed = working_memory.plan[:working_memory.current_step]
         remaining = working_memory.plan[working_memory.current_step:]
 
+        # Phase 1: Chain-of-thought analysis for revision
+        cot_analysis = ""
+        if self.enable_cot:
+            cot_analysis = self._generate_cot_analysis_for_revision(
+                working_memory, failure_reason
+            )
+
+        # Phase 2: Generate the revised plan
         prompt = (
             f"The current plan needs revision.\n\n"
             f"## Goal\n{working_memory.goal}\n\n"
@@ -599,6 +829,12 @@ class Planner:
             prompt += f"\n\n## Problem\n{failure_reason}"
         if working_memory.strategy != "default":
             prompt += f"\n\n## Strategy Hint\n{working_memory.strategy}"
+
+        if cot_analysis:
+            prompt += (
+                f"\n\n## Pre-Analysis (use this reasoning to inform your revised plan)\n"
+                f"{cot_analysis}\n"
+            )
 
         prompt += (
             "\n\nRevise the remaining steps. Return a JSON array of "
