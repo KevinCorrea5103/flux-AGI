@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 import threading
 import time
@@ -479,6 +480,23 @@ class ToolRegistry:
         return f"ToolRegistry(tools={tool_names})"
 
 
+def _compute_backoff_with_jitter(base_backoff: float, attempt: int, multiplier: float = 2.0, max_jitter_fraction: float = 0.5) -> float:
+    """Compute exponential backoff with jitter for a given attempt.
+
+    Args:
+        base_backoff: The initial backoff duration in seconds.
+        attempt: Zero-based attempt index (0 for the first retry wait).
+        multiplier: Multiplicative factor applied per attempt.
+        max_jitter_fraction: Maximum fraction of the computed delay to add as jitter.
+
+    Returns:
+        The backoff duration in seconds, including random jitter.
+    """
+    delay = base_backoff * (multiplier ** attempt)
+    jitter = random.uniform(0, max_jitter_fraction * delay)
+    return delay + jitter
+
+
 class Executor:
     """Executes plan steps by calling REAL tools. Shows progress."""
 
@@ -500,6 +518,11 @@ class Executor:
         self.backoff_multiplier = 2.0
         self.max_parallel_workers = 4  # max concurrent tool executions
         self.max_verification_retries = 2  # retries after verification failure
+        
+        # Per-tool-call retry settings (wraps each individual tool invocation)
+        self.tool_call_max_retries = 3
+        self.tool_call_initial_backoff = 1.0  # seconds
+        self.tool_call_backoff_multiplier = 2.0
         
         # LLM call retry settings
         self.llm_max_retries = 3
@@ -739,6 +762,101 @@ class Executor:
                 else:
                     raise last_error
 
+    def _invoke_tool_call_with_retry(
+        self,
+        tool_name: str,
+        tool_func: Callable,
+        tool_args: dict,
+        timeout: float,
+    ) -> Any:
+        """Invoke a single tool call wrapped in a retry loop with exponential backoff and jitter.
+
+        Catches transient exceptions (TimeoutError, ConnectionError, OSError) and retries
+        up to ``self.tool_call_max_retries`` times.  Permanent exceptions (ValueError,
+        TypeError, KeyError) are re-raised immediately without retry.  Every retry attempt
+        is logged with full exception details so failures are observable.
+
+        Args:
+            tool_name: Name of the tool (used for logging).
+            tool_func: The callable to invoke.
+            tool_args: Keyword arguments to pass to the callable.
+            timeout: Timeout in seconds for each individual attempt.
+
+        Returns:
+            The result of the tool call on success.
+
+        Raises:
+            The original exception if it is permanent or if all retry attempts are exhausted.
+        """
+        max_attempts = self.tool_call_max_retries
+        last_exception: Optional[BaseException] = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = self._execute_with_timeout(tool_func, timeout, **tool_args)
+                return result
+            except PERMANENT_EXCEPTIONS as exc:
+                # Permanent errors — log and re-raise immediately, no retry
+                logger.error(
+                    "Tool '%s' call attempt %d/%d hit permanent error [%s]: %s — not retrying",
+                    tool_name,
+                    attempt,
+                    max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise
+            except TRANSIENT_EXCEPTIONS as exc:
+                last_exception = exc
+                if attempt < max_attempts:
+                    backoff = _compute_backoff_with_jitter(
+                        self.tool_call_initial_backoff,
+                        attempt - 1,
+                        self.tool_call_backoff_multiplier,
+                    )
+                    logger.warning(
+                        "Tool '%s' call attempt %d/%d failed with transient error "
+                        "[%s]: %s. Retrying in %.2fs…",
+                        tool_name,
+                        attempt,
+                        max_attempts,
+                        type(exc).__name__,
+                        exc,
+                        backoff,
+                    )
+                    self._notify(
+                        f"  [tool-retry] Tool '{tool_name}' attempt {attempt}/{max_attempts} "
+                        f"failed with {type(exc).__name__}: {str(exc)[:120]}. "
+                        f"Retrying in {backoff:.2f}s…"
+                    )
+                    time.sleep(backoff)
+                else:
+                    logger.error(
+                        "Tool '%s' call exhausted all %d attempts. "
+                        "Last transient error [%s]: %s",
+                        tool_name,
+                        max_attempts,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    raise
+            except Exception as exc:
+                # Unknown / uncategorised exception — do NOT retry, re-raise
+                logger.error(
+                    "Tool '%s' call attempt %d/%d hit unexpected error [%s]: %s — not retrying",
+                    tool_name,
+                    attempt,
+                    max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise
+
+        # Safety net (should not be reached)
+        if last_exception is not None:
+            raise last_exception
+        raise RuntimeError(f"Unexpected exit from retry loop for tool '{tool_name}'")
+
     def _execute_tool_with_retry(
         self,
         tool_name: str,
@@ -798,7 +916,11 @@ class Executor:
         
         for attempt in range(self.max_retries):
             try:
-                result = self._execute_with_timeout(tool_func, effective_timeout, **tool_args)
+                # Use the inner per-call retry wrapper which handles transient
+                # retries with jitter for each individual invocation attempt.
+                result = self._invoke_tool_call_with_retry(
+                    tool_name, tool_func, tool_args, effective_timeout
+                )
                 return result
             except Exception as e:
                 last_error = e
