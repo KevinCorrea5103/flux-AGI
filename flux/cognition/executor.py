@@ -8,7 +8,7 @@ import re
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 
 from flux.llm.client import FluxLLM
@@ -238,12 +238,175 @@ def _build_recovery_hint(exc: BaseException, tool_name: str, category: str) -> s
     return f"Permanent error ({exc_name}) in tool '{tool_name}'. Fix the arguments or approach before retrying."
 
 
+@dataclass
+class ToolEntry:
+    """Represents a registered tool with its callable and metadata."""
+    name: str
+    func: Callable
+    description: str = ""
+    timeout: Optional[float] = None
+
+    def __repr__(self) -> str:
+        return f"ToolEntry(name={self.name!r}, description={self.description!r})"
+
+
+class ToolRegistry:
+    """Dynamic registry for tool functions.
+    
+    Allows tools to be registered, unregistered, listed, and looked up at runtime.
+    Supports both direct registration calls and a decorator pattern.
+    
+    Usage:
+        registry = ToolRegistry()
+        
+        # Register via method call
+        registry.register("my_tool", my_func, description="Does something", timeout=10.0)
+        
+        # Register via decorator
+        @registry.tool("my_tool", description="Does something", timeout=10.0)
+        def my_tool_func(**kwargs):
+            ...
+        
+        # Look up a tool
+        entry = registry.get_tool("my_tool")
+        
+        # List all tools
+        all_tools = registry.list_tools()
+        
+        # Unregister
+        registry.unregister("my_tool")
+    """
+
+    def __init__(self) -> None:
+        self._tools: Dict[str, ToolEntry] = {}
+
+    def register(
+        self,
+        name: str,
+        func: Callable,
+        description: str = "",
+        timeout: Optional[float] = None,
+    ) -> None:
+        """Register a tool function under the given name.
+        
+        Args:
+            name: Unique name for the tool.
+            func: The callable that implements the tool.
+            description: Human-readable description of what the tool does.
+            timeout: Optional timeout override in seconds for this tool.
+            
+        Raises:
+            ValueError: If a tool with the same name is already registered.
+        """
+        if name in self._tools:
+            raise ValueError(
+                f"Tool '{name}' is already registered. "
+                f"Use unregister() first if you want to replace it."
+            )
+        self._tools[name] = ToolEntry(
+            name=name,
+            func=func,
+            description=description,
+            timeout=timeout,
+        )
+        logger.debug("Registered tool: %s", name)
+
+    def unregister(self, name: str) -> None:
+        """Remove a tool from the registry.
+        
+        Args:
+            name: The name of the tool to remove.
+            
+        Raises:
+            KeyError: If no tool with that name is registered.
+        """
+        if name not in self._tools:
+            raise KeyError(f"Tool '{name}' is not registered.")
+        del self._tools[name]
+        logger.debug("Unregistered tool: %s", name)
+
+    def get_tool(self, name: str) -> Optional[ToolEntry]:
+        """Look up a tool by name.
+        
+        Args:
+            name: The tool name to look up.
+            
+        Returns:
+            The ToolEntry if found, or None if not registered.
+        """
+        return self._tools.get(name)
+
+    def list_tools(self) -> List[ToolEntry]:
+        """Return a list of all registered tool entries.
+        
+        Returns:
+            List of ToolEntry objects for all registered tools.
+        """
+        return list(self._tools.values())
+
+    def has_tool(self, name: str) -> bool:
+        """Check whether a tool is registered.
+        
+        Args:
+            name: The tool name to check.
+            
+        Returns:
+            True if the tool is registered, False otherwise.
+        """
+        return name in self._tools
+
+    def tool(
+        self,
+        name: str,
+        description: str = "",
+        timeout: Optional[float] = None,
+    ) -> Callable:
+        """Decorator to register a function as a tool.
+        
+        Usage:
+            @registry.tool("my_tool", description="Does X")
+            def my_tool(**kwargs):
+                ...
+        
+        Args:
+            name: Unique name for the tool.
+            description: Human-readable description.
+            timeout: Optional timeout override in seconds.
+            
+        Returns:
+            A decorator that registers the function and returns it unchanged.
+        """
+        def decorator(func: Callable) -> Callable:
+            self.register(name, func, description=description, timeout=timeout)
+            return func
+        return decorator
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._tools
+
+    def __len__(self) -> int:
+        return len(self._tools)
+
+    def __repr__(self) -> str:
+        tool_names = list(self._tools.keys())
+        return f"ToolRegistry(tools={tool_names})"
+
+
 class Executor:
     """Executes plan steps by calling REAL tools. Shows progress."""
 
     def __init__(self, llm: FluxLLM, tool_registry: Any = None):
         self.llm = llm
-        self.tool_registry = tool_registry
+        # Accept either a ToolRegistry instance or a legacy registry object
+        if isinstance(tool_registry, ToolRegistry):
+            self._registry = tool_registry
+        else:
+            self._registry = ToolRegistry()
+            # If a legacy registry was passed, try to adapt it
+            if tool_registry is not None:
+                self._legacy_tool_registry = tool_registry
+            else:
+                self._legacy_tool_registry = None
         self.on_action: Any = None  # callback for live progress
         self.max_retries = 3
         self.initial_backoff = 1.0  # seconds
@@ -277,6 +440,54 @@ class Executor:
             # Default for unknown tools
             "_default": 30.0
         }
+
+    @property
+    def registry(self) -> ToolRegistry:
+        """Access the tool registry for registering/querying tools."""
+        return self._registry
+
+    def _resolve_tool(self, tool_name: str) -> Optional[Callable]:
+        """Resolve a tool name to its callable function.
+        
+        First checks the ToolRegistry, then falls back to the legacy
+        tool_registry if one was provided.
+        
+        Args:
+            tool_name: The name of the tool to resolve.
+            
+        Returns:
+            The callable for the tool, or None if not found.
+        """
+        # Check the new ToolRegistry first
+        entry = self._registry.get_tool(tool_name)
+        if entry is not None:
+            return entry.func
+        
+        # Fall back to legacy tool_registry if available
+        if self._legacy_tool_registry is not None:
+            # Legacy registries might have various interfaces
+            # Try common patterns
+            if hasattr(self._legacy_tool_registry, 'get_tool'):
+                result = self._legacy_tool_registry.get_tool(tool_name)
+                if result is not None:
+                    # Could be a callable or a ToolEntry-like object
+                    if callable(result):
+                        return result
+                    if hasattr(result, 'func') and callable(result.func):
+                        return result.func
+            if hasattr(self._legacy_tool_registry, 'get'):
+                result = self._legacy_tool_registry.get(tool_name)
+                if result is not None and callable(result):
+                    return result
+            # Try dict-like access
+            try:
+                result = self._legacy_tool_registry[tool_name]
+                if callable(result):
+                    return result
+            except (KeyError, TypeError):
+                pass
+        
+        return None
 
     def _notify(self, message: str) -> None:
         """Notify the CLI of what we're doing."""
@@ -407,10 +618,12 @@ class Executor:
         self,
         tool_name: str,
         tool_args: dict,
-        tool_func: Any,
+        tool_func: Any = None,
         timeout: Optional[float] = None,
     ) -> Any:
         """Execute a tool invocation with classified retry logic.
+        
+        If tool_func is not provided, it will be resolved from the registry.
         
         Transient errors (TimeoutError, ConnectionError, OSError with errno) are
         retried up to max_retries times with exponential backoff (1s, 2s, 4s).
@@ -424,6 +637,34 @@ class Executor:
         Raises:
             ToolExecutionError: On permanent failure or exhausted retries.
         """
+        # Resolve the tool function if not provided
+        if tool_func is None:
+            tool_func = self._resolve_tool(tool_name)
+            if tool_func is None:
+                available = [e.name for e in self._registry.list_tools()]
+                raise ToolExecutionError(
+                    category="permanent",
+                    exception_type="ToolNotFoundError",
+                    tool_name=tool_name,
+                    message=(
+                        f"Tool '{tool_name}' is not registered. "
+                        f"Available tools: {available}"
+                    ),
+                    retry_count=0,
+                    recovery_hint=(
+                        f"Tool '{tool_name}' was not found in the registry. "
+                        f"Register it first using registry.register() or check "
+                        f"the tool name for typos. Available: {available}"
+                    ),
+                    sanitized_args=_sanitize_args(tool_args),
+                )
+
+        # Resolve timeout: check registry entry first, then tool_timeouts config
+        if timeout is None:
+            entry = self._registry.get_tool(tool_name)
+            if entry is not None and entry.timeout is not None:
+                timeout = entry.timeout
+
         backoff = self.initial_backoff
         last_error: Optional[BaseException] = None
         retries_attempted = 0
@@ -534,7 +775,16 @@ class Executor:
         )
 
     def _get_tool_timeout(self, tool_name: str) -> float:
-        """Get the configured timeout for a tool, falling back to default."""
+        """Get the configured timeout for a tool.
+        
+        Checks the registry entry first for a tool-specific timeout,
+        then falls back to the tool_timeouts config dict, then to the default.
+        """
+        # Check registry entry for timeout override
+        entry = self._registry.get_tool(tool_name)
+        if entry is not None and entry.timeout is not None:
+            return entry.timeout
+        # Fall back to configured timeouts
         return self.tool_timeouts.get(tool_name, self.tool_timeouts.get("_default", 30.0))
 
     def _execute_with_timeout(self, func: Any, timeout: float, **kwargs) -> Any:
