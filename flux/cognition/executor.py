@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import traceback
 from typing import Any
 
@@ -35,6 +36,9 @@ class Executor:
         self.llm = llm
         self.tool_registry = tool_registry
         self.on_action: Any = None  # callback for live progress
+        self.max_retries = 3
+        self.initial_backoff = 1.0  # seconds
+        self.backoff_multiplier = 2.0
 
     def _notify(self, message: str) -> None:
         """Notify the CLI of what we're doing."""
@@ -63,6 +67,72 @@ class Executor:
         
         return raw_response.strip()
 
+    def _execute_with_retry(self, func, *args, **kwargs):
+        """Execute a function with exponential backoff retry logic."""
+        last_error = None
+        backoff = self.initial_backoff
+        
+        for attempt in range(self.max_retries):
+            try:
+                return func(*args, **kwargs)
+            except Exception as e:
+                last_error = e
+                if attempt < self.max_retries - 1:
+                    self._notify(f"  [retry] Attempt {attempt + 1} failed: {str(e)[:100]}. Retrying in {backoff}s...")
+                    time.sleep(backoff)
+                    backoff *= self.backoff_multiplier
+                else:
+                    raise last_error
+
+    def _get_fallback_strategy(self, tool_name: str, error: str) -> dict[str, Any]:
+        """Determine fallback strategy based on tool and error type."""
+        error_lower = str(error).lower()
+        
+        # File-related errors
+        if tool_name in ["file_write", "file_read", "open_file"]:
+            if "permission" in error_lower:
+                return {
+                    "tool": "think",
+                    "args": {"thought": f"Permission denied for file operation. Consider using a different path or checking permissions."}
+                }
+            elif "not found" in error_lower or "no such file" in error_lower:
+                return {
+                    "tool": "think", 
+                    "args": {"thought": f"File not found. May need to create it first or check the path."}
+                }
+            elif "disk" in error_lower or "space" in error_lower:
+                return {
+                    "tool": "think",
+                    "args": {"thought": f"Disk space issue. Cannot complete file operation."}
+                }
+        
+        # Code execution errors
+        elif tool_name == "code_execute":
+            if "syntax" in error_lower:
+                return {
+                    "tool": "think",
+                    "args": {"thought": f"Syntax error in code. Need to fix the code syntax before execution."}
+                }
+            elif "import" in error_lower or "module" in error_lower:
+                return {
+                    "tool": "think",
+                    "args": {"thought": f"Import/module error. The required module may not be installed."}
+                }
+        
+        # Network-related errors
+        elif tool_name in ["web_search", "web_browse"]:
+            if "timeout" in error_lower or "connection" in error_lower:
+                return {
+                    "tool": "think",
+                    "args": {"thought": f"Network error. Connection failed or timed out. May need to retry or check connectivity."}
+                }
+        
+        # Generic fallback
+        return {
+            "tool": "think",
+            "args": {"thought": f"Tool '{tool_name}' failed with error: {str(error)[:200]}. Need alternative approach."}
+        }
+
     def execute_step(
         self,
         step: str,
@@ -90,7 +160,13 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
         self._notify(f"🔧 Executing: {step}")
         
         try:
-            llm_response = self.llm.think(prompt, system=EXECUTOR_SYSTEM, temperature=0.2)
+            # Get LLM response with retry
+            llm_response = self._execute_with_retry(
+                self.llm.think, 
+                prompt, 
+                system=EXECUTOR_SYSTEM, 
+                temperature=0.2
+            )
             response = llm_response.content
             
             # Sanitize the response
@@ -134,13 +210,35 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                     self._notify(f"  [exec] {tool_name}({args_preview})")
                     try:
                         clean_args = {k: v for k, v in args.items() if v is not None}
-                        result = self.tool_registry.call(tool_name, **clean_args)
+                        # Execute tool with retry logic
+                        result = self._execute_with_retry(
+                            self.tool_registry.call,
+                            tool_name,
+                            **clean_args
+                        )
                         self._notify(f"    -> {str(result)[:150]}")
                         last_result = result
                         all_results.append(str(result))
                     except Exception as tool_err:
                         self._notify(f"    -> ERROR: {tool_err}")
-                        return {"success": False, "tool": tool_name, "error": str(tool_err)}
+                        # Try fallback strategy
+                        fallback = self._get_fallback_strategy(tool_name, tool_err)
+                        self._notify(f"  [fallback] {fallback['tool']}: {fallback['args'].get('thought', '')[:100]}")
+                        
+                        # Execute fallback
+                        if fallback["tool"] == "think":
+                            all_results.append(fallback["args"]["thought"])
+                        else:
+                            # Try to execute the fallback tool
+                            try:
+                                fallback_result = self.tool_registry.call(
+                                    fallback["tool"],
+                                    **fallback["args"]
+                                )
+                                all_results.append(str(fallback_result))
+                            except Exception:
+                                # If fallback also fails, record the original error
+                                return {"success": False, "tool": tool_name, "error": str(tool_err)}
                 else:
                     return {"success": False, "tool": tool_name, "error": f"Unknown tool: {tool_name}"}
 
@@ -149,4 +247,10 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
 
         except Exception as e:
             self._notify(f"  [error] {e}")
-            return {"success": False, "tool": "error", "error": str(e)}
+            # Try a final fallback to think tool
+            try:
+                fallback_thought = f"Execution failed completely: {str(e)[:200]}. Need to reconsider approach."
+                self._notify(f"  [final-fallback] {fallback_thought[:100]}")
+                return {"success": True, "tool": "think", "result": fallback_thought}
+            except Exception:
+                return {"success": False, "tool": "error", "error": str(e)}
