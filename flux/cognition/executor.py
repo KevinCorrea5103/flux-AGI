@@ -6,7 +6,7 @@ import json
 import re
 import time
 import traceback
-from typing import Any
+from typing import Any, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 from flux.llm.client import FluxLLM
@@ -40,6 +40,28 @@ class Executor:
         self.max_retries = 3
         self.initial_backoff = 1.0  # seconds
         self.backoff_multiplier = 2.0
+        
+        # Configurable timeouts per tool type (in seconds)
+        self.tool_timeouts: Dict[str, float] = {
+            # File operations - usually fast
+            "file_write": 10.0,
+            "file_read": 10.0,
+            "open_file": 10.0,
+            "list_files": 10.0,
+            
+            # Code execution - might take longer
+            "code_execute": 60.0,
+            
+            # Web operations - network dependent
+            "web_search": 30.0,
+            "web_browse": 30.0,
+            
+            # Thinking - should be fast
+            "think": 5.0,
+            
+            # Default for unknown tools
+            "_default": 30.0
+        }
 
     def _notify(self, message: str) -> None:
         """Notify the CLI of what we're doing."""
@@ -95,6 +117,19 @@ class Executor:
                 # Cancel the future if possible
                 future.cancel()
                 raise TimeoutError(f"Tool execution exceeded timeout of {timeout} seconds")
+
+    def _get_tool_timeout(self, tool_name: str) -> float:
+        """Get the configured timeout for a specific tool."""
+        return self.tool_timeouts.get(tool_name, self.tool_timeouts["_default"])
+
+    def set_tool_timeout(self, tool_name: str, timeout: float) -> None:
+        """Set a custom timeout for a specific tool.
+        
+        Args:
+            tool_name: Name of the tool
+            timeout: Timeout in seconds
+        """
+        self.tool_timeouts[tool_name] = timeout
 
     def _get_fallback_strategy(self, tool_name: str, error: str) -> dict[str, Any]:
         """Determine fallback strategy based on tool and error type."""
@@ -156,14 +191,14 @@ class Executor:
         self,
         step: str,
         working_memory: WorkingMemory,
-        timeout: float = 30.0
+        timeout: Optional[float] = None
     ) -> dict[str, Any]:
         """Execute a single plan step — calls REAL tools.
         
         Args:
             step: The step to execute
             working_memory: Working memory instance
-            timeout: Maximum time in seconds for tool execution (default: 30)
+            timeout: Override timeout for all tools in this step (optional)
             
         Raises:
             TimeoutError: If tool execution exceeds the timeout limit
@@ -228,6 +263,9 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                 tool_name = call.get("tool", "think")
                 args = call.get("args", {})
                 last_tool = tool_name
+                
+                # Get timeout for this specific tool
+                tool_timeout = timeout if timeout is not None else self._get_tool_timeout(tool_name)
 
                 if tool_name == "think":
                     thought = args.get("thought", "")
@@ -236,7 +274,7 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                     all_results.append(thought)
                 elif self.tool_registry and tool_name:
                     args_preview = ", ".join(f"{k}={repr(v)[:50]}" for k, v in args.items())
-                    self._notify(f"  [exec] {tool_name}({args_preview})")
+                    self._notify(f"  [exec] {tool_name}({args_preview}) [timeout: {tool_timeout}s]")
                     try:
                         clean_args = {k: v for k, v in args.items() if v is not None}
                         # Execute tool with retry logic and timeout
@@ -246,7 +284,7 @@ Remember: Return ONLY valid JSON. Escape quotes properly."""
                                 tool_name,
                                 **clean_args
                             ),
-                            timeout
+                            tool_timeout
                         )
                         self._notify(f"    -> {str(result)[:150]}")
                         last_result = result
