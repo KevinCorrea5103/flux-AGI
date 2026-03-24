@@ -8,6 +8,10 @@ Uses a two-phase planning approach:
    resource requirements, and ordering constraints.
 2. Concrete plan generation: use the analysis as context to produce
    the step-by-step plan.
+
+Each plan step carries a ReasoningTrace that captures the rationale,
+assumptions, confidence score, and alternative approaches considered
+during the chain-of-thought analysis phase.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import json
 import logging
 import re
 from collections import deque
+from dataclasses import dataclass, field
 from typing import Any
 
 from flux.llm.client import FluxLLM
@@ -75,6 +80,102 @@ applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
 Be thorough but concise. Focus on actionable insights that will help create a better plan.
 Write your analysis as plain text (no JSON). This analysis will be fed into the planning phase."""
 
+_COT_STRUCTURED_SYSTEM = """You are the analytical reasoning module of Flux, an autonomous AGI on macOS.
+Your job is to think deeply about a goal BEFORE creating a plan. You do NOT create the plan itself.
+
+Analyze the goal and produce a STRUCTURED JSON analysis. Return a JSON object with this schema:
+
+{
+  "overall_analysis": "Brief summary of the goal and approach",
+  "sub_tasks": [
+    {
+      "description": "What this sub-task accomplishes",
+      "rationale": "Why this sub-task is needed",
+      "assumptions": ["assumption 1", "assumption 2"],
+      "confidence": 0.0 to 1.0,
+      "alternatives_considered": [
+        {"approach": "description of alternative", "reason_rejected": "why not chosen"}
+      ],
+      "failure_risks": ["risk 1", "risk 2"],
+      "recommended_tool": "tool_name",
+      "dependencies": ["description of what must happen first"],
+      "verification": "how to confirm success"
+    }
+  ]
+}
+
+Available tools: file_write, file_read, file_list, code_execute, shell,
+web_search, web_fetch, open_url, open_file, open_app, say, notify,
+applescript, clipboard_copy, clipboard_paste, system_info, list_running_apps
+
+Return ONLY the JSON object. No markdown fences. No extra text."""
+
+
+@dataclass
+class ReasoningTrace:
+    """Captures the reasoning artifacts behind a single plan step.
+
+    Attributes
+    ----------
+    rationale:
+        Why this step is necessary and what it accomplishes.
+    assumptions:
+        Key assumptions made when choosing this step.
+    confidence:
+        A 0.0–1.0 score indicating how confident the planner is that
+        this step will succeed as described.
+    alternatives_considered:
+        Other approaches that were evaluated and why they were not chosen.
+        Each entry is a dict with 'approach' and 'reason_rejected' keys.
+    failure_risks:
+        Potential failure modes identified during analysis.
+    raw_cot_excerpt:
+        The portion of the raw chain-of-thought text most relevant to
+        this step (may be empty if structured analysis was used).
+    """
+
+    rationale: str = ""
+    assumptions: list[str] = field(default_factory=list)
+    confidence: float = 0.5
+    alternatives_considered: list[dict[str, str]] = field(default_factory=list)
+    failure_risks: list[str] = field(default_factory=list)
+    raw_cot_excerpt: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a plain dictionary."""
+        return {
+            "rationale": self.rationale,
+            "assumptions": list(self.assumptions),
+            "confidence": self.confidence,
+            "alternatives_considered": [dict(a) for a in self.alternatives_considered],
+            "failure_risks": list(self.failure_risks),
+            "raw_cot_excerpt": self.raw_cot_excerpt,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ReasoningTrace:
+        """Deserialize from a plain dictionary."""
+        return cls(
+            rationale=data.get("rationale", ""),
+            assumptions=data.get("assumptions", []),
+            confidence=data.get("confidence", 0.5),
+            alternatives_considered=data.get("alternatives_considered", []),
+            failure_risks=data.get("failure_risks", []),
+            raw_cot_excerpt=data.get("raw_cot_excerpt", ""),
+        )
+
+    @classmethod
+    def default(cls) -> ReasoningTrace:
+        """Return a default trace for steps without analysis."""
+        return cls(
+            rationale="No chain-of-thought analysis was performed for this step.",
+            assumptions=[],
+            confidence=0.5,
+            alternatives_considered=[],
+            failure_risks=[],
+            raw_cot_excerpt="",
+        )
+
 
 class PlanDependencyError(Exception):
     """Raised when plan step dependencies contain cycles or unreachable nodes."""
@@ -123,6 +224,25 @@ def _build_cot_system_prompt(tools_key: tuple[str, ...] | None) -> str:
 
     tools_csv = ", ".join(tools_key)
     base = _COT_ANALYSIS_SYSTEM
+    marker = "Available tools: "
+    idx = base.find(marker)
+    if idx == -1:
+        return base + f"\n\nAvailable tools: {tools_csv}"
+
+    before = base[:idx + len(marker)]
+    after_newline = base.find("\n", idx)
+    after = base[after_newline:] if after_newline != -1 else ""
+    return before + tools_csv + after
+
+
+@functools.lru_cache(maxsize=32)
+def _build_cot_structured_system_prompt(tools_key: tuple[str, ...] | None) -> str:
+    """Build and cache the structured chain-of-thought system prompt."""
+    if tools_key is None:
+        return _COT_STRUCTURED_SYSTEM
+
+    tools_csv = ", ".join(tools_key)
+    base = _COT_STRUCTURED_SYSTEM
     marker = "Available tools: "
     idx = base.find(marker)
     if idx == -1:
@@ -464,10 +584,190 @@ def _steps_to_strings(parsed_steps: list[dict[str, Any]]) -> list[str]:
     return [s["step"] for s in parsed_steps]
 
 
+def _parse_structured_cot(raw_json: Any) -> list[dict[str, Any]]:
+    """Parse structured chain-of-thought JSON into a list of sub-task analyses.
+
+    Parameters
+    ----------
+    raw_json:
+        The parsed JSON from the structured CoT LLM call.
+
+    Returns
+    -------
+    list[dict[str, Any]]
+        A list of sub-task analysis dicts, each suitable for building
+        a ReasoningTrace.
+    """
+    if not isinstance(raw_json, dict):
+        return []
+
+    sub_tasks = raw_json.get("sub_tasks", [])
+    if not isinstance(sub_tasks, list):
+        return []
+
+    result = []
+    for st in sub_tasks:
+        if not isinstance(st, dict):
+            continue
+        result.append({
+            "description": st.get("description", ""),
+            "rationale": st.get("rationale", ""),
+            "assumptions": st.get("assumptions", []) if isinstance(st.get("assumptions"), list) else [],
+            "confidence": float(st.get("confidence", 0.5)) if isinstance(st.get("confidence"), (int, float)) else 0.5,
+            "alternatives_considered": st.get("alternatives_considered", []) if isinstance(st.get("alternatives_considered"), list) else [],
+            "failure_risks": st.get("failure_risks", []) if isinstance(st.get("failure_risks"), list) else [],
+            "recommended_tool": st.get("recommended_tool", ""),
+            "dependencies": st.get("dependencies", []) if isinstance(st.get("dependencies"), list) else [],
+            "verification": st.get("verification", ""),
+        })
+    return result
+
+
+def _match_traces_to_steps(
+    sub_task_analyses: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    raw_cot_text: str = "",
+) -> list[ReasoningTrace]:
+    """Match structured CoT sub-task analyses to plan steps.
+
+    Uses a simple heuristic: match by position (1:1 mapping) when counts
+    align, otherwise distribute analyses across steps proportionally.
+    Falls back to a combined trace when matching is ambiguous.
+
+    Parameters
+    ----------
+    sub_task_analyses:
+        The parsed sub-task analyses from structured CoT.
+    steps:
+        The plan steps to match against.
+    raw_cot_text:
+        The raw chain-of-thought text (used as fallback excerpt).
+
+    Returns
+    -------
+    list[ReasoningTrace]
+        One ReasoningTrace per step.
+    """
+    num_steps = len(steps)
+    if num_steps == 0:
+        return []
+
+    traces: list[ReasoningTrace] = []
+
+    if not sub_task_analyses:
+        # No structured analysis available — create traces from raw CoT text
+        for i in range(num_steps):
+            traces.append(ReasoningTrace(
+                rationale=f"Step {i}: {steps[i].get('step', '')}",
+                assumptions=[],
+                confidence=0.5,
+                alternatives_considered=[],
+                failure_risks=[],
+                raw_cot_excerpt=raw_cot_text,
+            ))
+        return traces
+
+    num_analyses = len(sub_task_analyses)
+
+    if num_analyses == num_steps:
+        # Perfect 1:1 mapping
+        for i in range(num_steps):
+            a = sub_task_analyses[i]
+            alts = []
+            for alt in a.get("alternatives_considered", []):
+                if isinstance(alt, dict):
+                    alts.append({
+                        "approach": str(alt.get("approach", "")),
+                        "reason_rejected": str(alt.get("reason_rejected", "")),
+                    })
+            traces.append(ReasoningTrace(
+                rationale=a.get("rationale", a.get("description", "")),
+                assumptions=[str(x) for x in a.get("assumptions", [])],
+                confidence=a.get("confidence", 0.5),
+                alternatives_considered=alts,
+                failure_risks=[str(x) for x in a.get("failure_risks", [])],
+                raw_cot_excerpt=raw_cot_text,
+            ))
+    elif num_analyses > num_steps:
+        # More analyses than steps — group analyses per step
+        # Distribute proportionally
+        for i in range(num_steps):
+            start = (i * num_analyses) // num_steps
+            end = ((i + 1) * num_analyses) // num_steps
+            group = sub_task_analyses[start:end] if end > start else [sub_task_analyses[min(i, num_analyses - 1)]]
+
+            # Merge the group
+            combined_rationale = "; ".join(
+                a.get("rationale", a.get("description", "")) for a in group if a.get("rationale") or a.get("description")
+            )
+            combined_assumptions: list[str] = []
+            combined_alts: list[dict[str, str]] = []
+            combined_risks: list[str] = []
+            avg_confidence = 0.0
+
+            for a in group:
+                combined_assumptions.extend(str(x) for x in a.get("assumptions", []))
+                combined_risks.extend(str(x) for x in a.get("failure_risks", []))
+                for alt in a.get("alternatives_considered", []):
+                    if isinstance(alt, dict):
+                        combined_alts.append({
+                            "approach": str(alt.get("approach", "")),
+                            "reason_rejected": str(alt.get("reason_rejected", "")),
+                        })
+                avg_confidence += a.get("confidence", 0.5)
+
+            avg_confidence /= max(len(group), 1)
+
+            traces.append(ReasoningTrace(
+                rationale=combined_rationale or f"Step {i}",
+                assumptions=combined_assumptions,
+                confidence=avg_confidence,
+                alternatives_considered=combined_alts,
+                failure_risks=combined_risks,
+                raw_cot_excerpt=raw_cot_text,
+            ))
+    else:
+        # Fewer analyses than steps — spread analyses, fill gaps with defaults
+        for i in range(num_steps):
+            analysis_idx = (i * num_analyses) // num_steps
+            if analysis_idx < num_analyses:
+                a = sub_task_analyses[analysis_idx]
+                alts = []
+                for alt in a.get("alternatives_considered", []):
+                    if isinstance(alt, dict):
+                        alts.append({
+                            "approach": str(alt.get("approach", "")),
+                            "reason_rejected": str(alt.get("reason_rejected", "")),
+                        })
+                traces.append(ReasoningTrace(
+                    rationale=a.get("rationale", a.get("description", "")),
+                    assumptions=[str(x) for x in a.get("assumptions", [])],
+                    confidence=a.get("confidence", 0.5),
+                    alternatives_considered=alts,
+                    failure_risks=[str(x) for x in a.get("failure_risks", [])],
+                    raw_cot_excerpt=raw_cot_text,
+                ))
+            else:
+                traces.append(ReasoningTrace(
+                    rationale=f"Step {i}: {steps[i].get('step', '')}",
+                    assumptions=[],
+                    confidence=0.5,
+                    alternatives_considered=[],
+                    failure_risks=[],
+                    raw_cot_excerpt=raw_cot_text,
+                ))
+
+    return traces
+
+
+# Keep the old module-level name around for any external consumers.
+PLANNER_SYSTEM = _PLANNER_SYSTEM_BASE
+
+
 class PlanStep:
     """Represents a single step in a plan with metadata."""
 
-    __slots__ = ("description", "depends_on", "verify", "index")
+    __slots__ = ("description", "depends_on", "verify", "index", "reasoning_trace")
 
     def __init__(
         self,
@@ -475,11 +775,13 @@ class PlanStep:
         depends_on: list[int] | None = None,
         verify: str = "",
         index: int = 0,
+        reasoning_trace: ReasoningTrace | None = None,
     ):
         self.description = description
         self.depends_on = depends_on or []
         self.verify = verify
         self.index = index
+        self.reasoning_trace = reasoning_trace or ReasoningTrace.default()
 
     def __str__(self) -> str:
         return self.description
@@ -487,7 +789,8 @@ class PlanStep:
     def __repr__(self) -> str:
         return (
             f"PlanStep(index={self.index}, description={self.description!r}, "
-            f"depends_on={self.depends_on}, verify={self.verify!r})"
+            f"depends_on={self.depends_on}, verify={self.verify!r}, "
+            f"reasoning_confidence={self.reasoning_trace.confidence:.2f})"
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -495,15 +798,25 @@ class PlanStep:
             "step": self.description,
             "depends_on": self.depends_on,
             "verify": self.verify,
+            "reasoning_trace": self.reasoning_trace.to_dict(),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], index: int = 0) -> PlanStep:
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        index: int = 0,
+        reasoning_trace: ReasoningTrace | None = None,
+    ) -> PlanStep:
+        trace = reasoning_trace
+        if trace is None and "reasoning_trace" in data:
+            trace = ReasoningTrace.from_dict(data["reasoning_trace"])
         return cls(
             description=data["step"],
             depends_on=data.get("depends_on", []),
             verify=data.get("verify", ""),
             index=index,
+            reasoning_trace=trace,
         )
 
 
@@ -665,8 +978,10 @@ class Planner:
     """Generates and revises plans for achieving goals.
 
     Uses a two-phase approach:
-    1. Chain-of-thought analysis phase: reason about the problem
-    2. Plan generation phase: produce concrete steps informed by the analysis
+    1. Chain-of-thought analysis phase: reason about the problem and
+       produce ReasoningTrace artifacts for each anticipated sub-task.
+    2. Plan generation phase: produce concrete steps informed by the
+       analysis, with ReasoningTraces attached.
     """
 
     def __init__(self, llm: FluxLLM, *, enable_cot: bool = True):
@@ -693,17 +1008,29 @@ class Planner:
             tools_key = tuple(available_tools)
         return _build_cot_system_prompt(tools_key)
 
+    @staticmethod
+    def _cot_structured_system_prompt(available_tools: list[str] | None) -> str:
+        """Return a (cached) structured CoT system prompt for *available_tools*."""
+        tools_key: tuple[str, ...] | None = None
+        if available_tools:
+            tools_key = tuple(available_tools)
+        return _build_cot_structured_system_prompt(tools_key)
+
     def _generate_cot_analysis(
         self,
         goal: str,
         context: str = "",
         available_tools: list[str] | None = None,
-    ) -> str:
+    ) -> tuple[str, list[dict[str, Any]]]:
         """Phase 1: Generate a chain-of-thought analysis of the goal.
 
         This prompts the LLM to reason about dependencies, failure points,
         resource requirements, and ordering constraints WITHOUT producing
-        the actual plan. The output is plain text reasoning.
+        the actual plan.
+
+        First attempts a structured JSON analysis to extract per-sub-task
+        reasoning traces. Falls back to plain-text analysis if structured
+        extraction fails.
 
         Parameters
         ----------
@@ -716,15 +1043,66 @@ class Planner:
 
         Returns
         -------
-        str
-            The chain-of-thought analysis text, or an empty string if
-            the analysis fails (plan generation will proceed without it).
+        tuple[str, list[dict[str, Any]]]
+            A tuple of (raw_cot_text, sub_task_analyses) where
+            raw_cot_text is the plain-text analysis and sub_task_analyses
+            is a list of structured per-sub-task reasoning dicts (may be
+            empty if structured extraction failed).
         """
-        cot_system = self._cot_system_prompt(available_tools)
+        sub_task_analyses: list[dict[str, Any]] = []
+
+        # Try structured CoT first
+        structured_system = self._cot_structured_system_prompt(available_tools)
 
         tools_info = ""
         if available_tools:
             tools_info = f"\nAvailable tools: {', '.join(available_tools)}"
+
+        structured_prompt = (
+            f"Analyze the following goal and produce a structured JSON analysis.\n\n"
+            f"## Goal\n{goal}\n"
+            f"{tools_info}\n"
+        )
+        if context:
+            structured_prompt += f"\n## Context\n{context}\n"
+
+        structured_prompt += (
+            "\nReturn a JSON object with 'overall_analysis' (string) and "
+            "'sub_tasks' (array of objects with 'description', 'rationale', "
+            "'assumptions', 'confidence', 'alternatives_considered', "
+            "'failure_risks', 'recommended_tool', 'dependencies', 'verification')."
+        )
+
+        raw_cot_text = ""
+
+        try:
+            structured_raw = self.llm.extract_json(
+                structured_prompt, system=structured_system
+            )
+            if isinstance(structured_raw, dict):
+                sub_task_analyses = _parse_structured_cot(structured_raw)
+                raw_cot_text = structured_raw.get("overall_analysis", "")
+                if sub_task_analyses:
+                    logger.debug(
+                        "Structured CoT analysis generated with %d sub-tasks.",
+                        len(sub_task_analyses),
+                    )
+                    if not raw_cot_text:
+                        # Synthesize a text summary from the structured data
+                        raw_cot_text = "; ".join(
+                            a.get("description", "") for a in sub_task_analyses
+                        )
+                    return raw_cot_text, sub_task_analyses
+        except Exception as exc:
+            logger.debug(
+                "Structured CoT extraction failed: %s (%s). "
+                "Falling back to plain-text CoT.",
+                exc,
+                type(exc).__name__,
+            )
+
+        # Fall back to plain-text CoT
+        cot_system = self._cot_system_prompt(available_tools)
 
         cot_prompt = (
             f"Analyze the following goal before we create an execution plan.\n\n"
@@ -750,12 +1128,12 @@ class Planner:
             analysis = self.llm.chat(cot_prompt, system=cot_system)
             if isinstance(analysis, str) and analysis.strip():
                 logger.debug(
-                    "Chain-of-thought analysis generated (%d chars).",
+                    "Plain-text chain-of-thought analysis generated (%d chars).",
                     len(analysis),
                 )
-                return analysis.strip()
+                return analysis.strip(), []
             logger.warning("Chain-of-thought analysis returned empty response.")
-            return ""
+            return "", []
         except Exception as exc:
             logger.warning(
                 "Chain-of-thought analysis failed: %s (%s). "
@@ -763,13 +1141,13 @@ class Planner:
                 exc,
                 type(exc).__name__,
             )
-            return ""
+            return "", []
 
     def _generate_cot_analysis_for_revision(
         self,
         working_memory: WorkingMemory,
         failure_reason: str = "",
-    ) -> str:
+    ) -> tuple[str, list[dict[str, Any]]]:
         """Phase 1 for revision: Analyze what went wrong and how to fix it.
 
         Parameters
@@ -781,13 +1159,63 @@ class Planner:
 
         Returns
         -------
-        str
-            The chain-of-thought analysis text for revision.
+        tuple[str, list[dict[str, Any]]]
+            A tuple of (raw_cot_text, sub_task_analyses).
         """
-        cot_system = self._cot_system_prompt(None)
+        # Try structured analysis for revision
+        structured_system = self._cot_structured_system_prompt(None)
 
         completed = working_memory.plan[:working_memory.current_step]
         remaining = working_memory.plan[working_memory.current_step:]
+
+        structured_prompt = (
+            f"Analyze a plan revision scenario and produce a structured JSON analysis.\n\n"
+            f"## Goal\n{working_memory.goal}\n\n"
+            f"## Completed Steps\n"
+            + "\n".join(f"- [done] {s}" for s in completed)
+            + f"\n\n## Remaining Steps (current plan)\n"
+            + "\n".join(f"- {s}" for s in remaining)
+        )
+        if failure_reason:
+            structured_prompt += f"\n\n## Problem Encountered\n{failure_reason}"
+        if working_memory.strategy != "default":
+            structured_prompt += f"\n\n## Strategy Hint\n{working_memory.strategy}"
+
+        structured_prompt += (
+            "\n\nReturn a JSON object with 'overall_analysis' (string) and "
+            "'sub_tasks' (array of objects with 'description', 'rationale', "
+            "'assumptions', 'confidence', 'alternatives_considered', "
+            "'failure_risks', 'recommended_tool', 'dependencies', 'verification'). "
+            "The sub_tasks should describe the REVISED steps needed."
+        )
+
+        try:
+            structured_raw = self.llm.extract_json(
+                structured_prompt, system=structured_system
+            )
+            if isinstance(structured_raw, dict):
+                sub_task_analyses = _parse_structured_cot(structured_raw)
+                raw_cot_text = structured_raw.get("overall_analysis", "")
+                if sub_task_analyses:
+                    logger.debug(
+                        "Structured revision CoT generated with %d sub-tasks.",
+                        len(sub_task_analyses),
+                    )
+                    if not raw_cot_text:
+                        raw_cot_text = "; ".join(
+                            a.get("description", "") for a in sub_task_analyses
+                        )
+                    return raw_cot_text, sub_task_analyses
+        except Exception as exc:
+            logger.debug(
+                "Structured revision CoT failed: %s (%s). "
+                "Falling back to plain-text.",
+                exc,
+                type(exc).__name__,
+            )
+
+        # Fall back to plain-text CoT for revision
+        cot_system = self._cot_system_prompt(None)
 
         cot_prompt = (
             f"Analyze a plan revision scenario before we create the revised plan.\n\n"
@@ -820,9 +1248,9 @@ class Planner:
                     "Revision chain-of-thought analysis generated (%d chars).",
                     len(analysis),
                 )
-                return analysis.strip()
+                return analysis.strip(), []
             logger.warning("Revision chain-of-thought analysis returned empty.")
-            return ""
+            return "", []
         except Exception as exc:
             logger.warning(
                 "Revision chain-of-thought analysis failed: %s (%s). "
@@ -830,7 +1258,7 @@ class Planner:
                 exc,
                 type(exc).__name__,
             )
-            return ""
+            return "", []
 
     def _call_llm_for_plan(
         self,
@@ -907,15 +1335,18 @@ class Planner:
         """Generate a structured plan with dependency and verification info.
 
         Uses a two-phase approach when ``enable_cot`` is True:
-        1. Chain-of-thought analysis: reason about the problem
-        2. Plan generation: produce concrete steps informed by the analysis
+        1. Chain-of-thought analysis: reason about the problem and produce
+           ReasoningTrace artifacts for each anticipated sub-task.
+        2. Plan generation: produce concrete steps informed by the analysis,
+           with ReasoningTraces attached.
         """
         system = self._system_prompt(available_tools)
 
         # Phase 1: Chain-of-thought analysis
         cot_analysis = ""
+        sub_task_analyses: list[dict[str, Any]] = []
         if self.enable_cot:
-            cot_analysis = self._generate_cot_analysis(
+            cot_analysis, sub_task_analyses = self._generate_cot_analysis(
                 goal, context, available_tools
             )
 
@@ -945,9 +1376,19 @@ class Planner:
 
         try:
             parsed = self._call_llm_for_plan(prompt, system, goal)
-            plan_steps = [
-                PlanStep.from_dict(s, index=i) for i, s in enumerate(parsed)
-            ]
+
+            # Build reasoning traces from CoT analysis
+            traces = _match_traces_to_steps(
+                sub_task_analyses, parsed, cot_analysis
+            )
+
+            plan_steps = []
+            for i, s in enumerate(parsed):
+                trace = traces[i] if i < len(traces) else ReasoningTrace.default()
+                plan_steps.append(
+                    PlanStep.from_dict(s, index=i, reasoning_trace=trace)
+                )
+
             # Final validation of the constructed PlanStep list
             # (This is a safety net; _parse_plan_steps already validates,
             # but _safe_parse_llm_plan may have used salvage paths.)
@@ -965,8 +1406,22 @@ class Planner:
                         depends_on=[],
                         verify="Check that the goal was achieved",
                         index=0,
+                        reasoning_trace=ReasoningTrace(
+                            rationale=f"Fallback due to dependency error: {dep_exc}",
+                            assumptions=["Original plan had dependency issues"],
+                            confidence=0.3,
+                            alternatives_considered=[],
+                            failure_risks=["Plan dependency graph was invalid"],
+                            raw_cot_excerpt=cot_analysis,
+                        ),
                     )
                 ]
+
+            logger.debug(
+                "Created structured plan with %d steps, %d with reasoning traces.",
+                len(plan_steps),
+                sum(1 for s in plan_steps if s.reasoning_trace.rationale),
+            )
             return plan_steps
         except Exception as exc:
             # Ultimate safety net: should never reach here given
@@ -983,6 +1438,14 @@ class Planner:
                     depends_on=[],
                     verify="Check that the goal was achieved",
                     index=0,
+                    reasoning_trace=ReasoningTrace(
+                        rationale=f"Fallback due to plan creation error: {exc}",
+                        assumptions=[],
+                        confidence=0.2,
+                        alternatives_considered=[],
+                        failure_risks=["Plan creation failed entirely"],
+                        raw_cot_excerpt=cot_analysis,
+                    ),
                 )
             ]
 
@@ -1007,8 +1470,10 @@ class Planner:
         """Revise the remaining plan, returning structured PlanStep objects.
 
         Uses a two-phase approach when ``enable_cot`` is True:
-        1. Chain-of-thought analysis of what went wrong
-        2. Revised plan generation informed by the analysis
+        1. Chain-of-thought analysis of what went wrong, producing
+           ReasoningTrace artifacts.
+        2. Revised plan generation informed by the analysis, with
+           ReasoningTraces attached.
         """
         system = self._system_prompt(None)
 
@@ -1017,8 +1482,9 @@ class Planner:
 
         # Phase 1: Chain-of-thought analysis for revision
         cot_analysis = ""
+        sub_task_analyses: list[dict[str, Any]] = []
         if self.enable_cot:
-            cot_analysis = self._generate_cot_analysis_for_revision(
+            cot_analysis, sub_task_analyses = self._generate_cot_analysis_for_revision(
                 working_memory, failure_reason
             )
 
@@ -1054,6 +1520,11 @@ class Planner:
                 prompt, system, working_memory.goal
             )
 
+            # Build reasoning traces for the new steps
+            traces = _match_traces_to_steps(
+                sub_task_analyses, parsed, cot_analysis
+            )
+
             # Rebuild full plan: completed (as plain steps) + new structured steps
             completed_steps = [
                 PlanStep(
@@ -1061,19 +1532,30 @@ class Planner:
                     depends_on=[i - 1] if i > 0 else [],
                     verify="Already completed",
                     index=i,
+                    reasoning_trace=ReasoningTrace(
+                        rationale="Step already completed before revision.",
+                        assumptions=[],
+                        confidence=1.0,
+                        alternatives_considered=[],
+                        failure_risks=[],
+                        raw_cot_excerpt="",
+                    ),
                 )
                 for i, s in enumerate(completed)
             ]
             offset = len(completed)
-            new_steps = [
-                PlanStep(
-                    description=s["step"],
-                    depends_on=[d + offset for d in s.get("depends_on", [])],
-                    verify=s.get("verify", "Check that the action completed without errors"),
-                    index=i + offset,
+            new_steps = []
+            for i, s in enumerate(parsed):
+                trace = traces[i] if i < len(traces) else ReasoningTrace.default()
+                new_steps.append(
+                    PlanStep(
+                        description=s["step"],
+                        depends_on=[d + offset for d in s.get("depends_on", [])],
+                        verify=s.get("verify", "Check that the action completed without errors"),
+                        index=i + offset,
+                        reasoning_trace=trace,
+                    )
                 )
-                for i, s in enumerate(parsed)
-            ]
             full_plan = completed_steps + new_steps
 
             # Validate the full revised plan's dependency graph
@@ -1088,6 +1570,13 @@ class Planner:
                 # Fall through to the original plan return below
                 raise  # re-raise to hit the outer except
 
+            logger.debug(
+                "Revised structured plan: %d completed + %d new steps, "
+                "%d with reasoning traces.",
+                len(completed_steps),
+                len(new_steps),
+                sum(1 for s in new_steps if s.reasoning_trace.rationale),
+            )
             return full_plan
         except PlanDependencyError:
             # Already logged above; fall through to return original plan
@@ -1107,6 +1596,14 @@ class Planner:
                 depends_on=[i - 1] if i > 0 else [],
                 verify="Check that the action completed without errors",
                 index=i,
+                reasoning_trace=ReasoningTrace(
+                    rationale="Revision failed; retaining original step.",
+                    assumptions=["Original plan is still viable"],
+                    confidence=0.4,
+                    alternatives_considered=[],
+                    failure_risks=["Revision was attempted due to a failure"],
+                    raw_cot_excerpt=cot_analysis if cot_analysis else "",
+                ),
             )
             for i, s in enumerate(working_memory.plan)
         ]
