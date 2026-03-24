@@ -522,7 +522,7 @@ def main():
         description="Flux — Self-Evolving Cognitive AGI Architecture"
     )
     parser.add_argument(
-        "--model", default="claude-opus-4-20250514",
+        "--model", default="claude-opus-4-6",
         help="Claude model to use",
     )
     parser.add_argument(

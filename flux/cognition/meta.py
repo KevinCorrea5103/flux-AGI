@@ -6,6 +6,7 @@ evaluates confidence, and suggests strategy changes.
 
 from __future__ import annotations
 
+import socket
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -31,6 +32,18 @@ class Reflection:
     suggested_strategy: str | None = None
 
 
+# Exception types we consider "network/timeout/malformed" errors
+_NETWORK_AND_PARSE_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    socket.timeout,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+)
+
 META_SYSTEM = """You are the meta-cognitive module of Flux, an AGI system.
 Your job is to evaluate the agent's own performance with brutal honesty.
 
@@ -42,6 +55,17 @@ You monitor for:
 5. Signs that the agent is stuck in a loop
 
 Be concise but precise. If something is wrong, say it clearly."""
+
+
+def _safe_failure_reflection(failure_mode: str) -> Reflection:
+    """Return a safe default Reflection for when an LLM call fails."""
+    return Reflection(
+        confidence=Confidence.CRITICAL_FAILURE,
+        scores={},
+        analysis="Meta-cognitive LLM call failed.",
+        failure_mode=failure_mode,
+        suggested_strategy=None,
+    )
 
 
 class MetaCognition:
@@ -93,27 +117,40 @@ class MetaCognition:
 
         try:
             data = self.llm.extract_json(prompt, system=META_SYSTEM)
-        except Exception:
-            # If meta-cognition fails, assume medium confidence
-            return Reflection(
-                confidence=Confidence.MEDIUM,
-                scores={k: 5.0 for k in rubric},
-                analysis="Meta-cognitive evaluation failed — proceeding with caution.",
+        except _NETWORK_AND_PARSE_ERRORS as exc:
+            reflection = _safe_failure_reflection(
+                f"extract_json failed during evaluate_step: {type(exc).__name__}: {exc}"
             )
+            self.reflection_history.append(reflection)
+            return reflection
+        except Exception:
+            # Catch-all for any other unexpected errors
+            reflection = _safe_failure_reflection(
+                "extract_json failed during evaluate_step: unexpected error"
+            )
+            self.reflection_history.append(reflection)
+            return reflection
 
-        confidence = Confidence.MEDIUM
         try:
-            confidence = Confidence(data.get("confidence", "medium"))
-        except ValueError:
-            pass
+            confidence = Confidence.MEDIUM
+            try:
+                confidence = Confidence(data.get("confidence", "medium"))
+            except ValueError:
+                pass
 
-        reflection = Reflection(
-            confidence=confidence,
-            scores=data.get("scores", {}),
-            analysis=data.get("analysis", ""),
-            failure_mode=data.get("failure_mode"),
-            suggested_strategy=data.get("suggested_strategy"),
-        )
+            reflection = Reflection(
+                confidence=confidence,
+                scores=data.get("scores", {}),
+                analysis=data.get("analysis", ""),
+                failure_mode=data.get("failure_mode"),
+                suggested_strategy=data.get("suggested_strategy"),
+            )
+        except _NETWORK_AND_PARSE_ERRORS as exc:
+            reflection = _safe_failure_reflection(
+                f"Malformed response during evaluate_step parsing: {type(exc).__name__}: {exc}"
+            )
+            self.reflection_history.append(reflection)
+            return reflection
 
         self.reflection_history.append(reflection)
         return reflection
@@ -145,8 +182,22 @@ class MetaCognition:
                 f"Suggest a fundamentally different approach. "
                 f"Be specific and actionable. Return a plain text strategy."
             )
-            response = self.llm.think(prompt, system=META_SYSTEM, temperature=0.8)
-            return response.content.strip()
+            try:
+                response = self.llm.think(prompt, system=META_SYSTEM, temperature=0.8)
+                return response.content.strip()
+            except _NETWORK_AND_PARSE_ERRORS as exc:
+                # Record the failure as a reflection so should_stop can detect repeated issues
+                reflection = _safe_failure_reflection(
+                    f"llm.think failed during evaluate_strategy: {type(exc).__name__}: {exc}"
+                )
+                self.reflection_history.append(reflection)
+                return None
+            except Exception as exc:
+                reflection = _safe_failure_reflection(
+                    f"llm.think failed during evaluate_strategy: unexpected error: {type(exc).__name__}: {exc}"
+                )
+                self.reflection_history.append(reflection)
+                return None
 
         return None
 

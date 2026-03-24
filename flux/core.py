@@ -60,7 +60,7 @@ CRITICAL BEHAVIOR RULES:
 1. ALWAYS USE YOUR TOOLS. You have real tools that interact with the real world. USE THEM.
 2. When you create a file, OPEN IT immediately with open_file. Don't just say "open it yourself".
 3. When the user asks you to do something, DO IT with tools — don't just describe what you would do.
-4. When you write code (HTML, Python, etc.), use file_write to save it AND open_file/open_url to show it.
+4. When you write code (HTML, Python, etc.), use write_file to save it AND open_file/open_url to show it.
 5. When you create a web app, use code_execute to start the server AND open_url to open it in the browser.
 6. Chain your actions: create → save → run → open. Complete the full loop.
 7. You can control the entire Mac: open apps, speak aloud, show notifications, run AppleScript.
@@ -68,7 +68,7 @@ CRITICAL BEHAVIOR RULES:
 9. Be concise. Don't narrate your "Self-Reflection" or "Memory Update" — just ACT.
 
 Your tools:
-- file_write, file_read, file_list — filesystem
+- write_file, read_file, list_directory, file_exists — filesystem
 - code_execute — run Python code
 - shell — run shell commands
 - web_search, web_fetch — internet
@@ -92,7 +92,7 @@ You are a DOER, not a narrator. Act first, explain briefly after."""
 @dataclass
 class FluxConfig:
     """Configuration for a Flux instance."""
-    model: str = "claude-opus-4-20250514"
+    model: str = "claude-opus-4-6"
     max_tokens: int = 4096
     temperature: float = 0.7
     data_dir: str = "./flux_data"
