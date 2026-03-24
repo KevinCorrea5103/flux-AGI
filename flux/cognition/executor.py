@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
+import inspect
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -333,16 +336,21 @@ class ToolEntry:
     func: Callable
     description: str = ""
     timeout: Optional[float] = None
+    tags: List[str] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __repr__(self) -> str:
-        return f"ToolEntry(name={self.name!r}, description={self.description!r})"
+        return f"ToolEntry(name={self.name!r}, description={self.description!r}, tags={self.tags!r})"
 
 
 class ToolRegistry:
     """Dynamic registry for tool functions.
     
-    Allows tools to be registered, unregistered, listed, and looked up at runtime.
-    Supports both direct registration calls and a decorator pattern.
+    Allows tools to be registered, unregistered, discovered, listed, and looked
+    up at runtime. Supports both direct registration calls and a decorator pattern.
+    
+    The registry is thread-safe: all mutations and reads are protected by a
+    reentrant lock so tools can be added/removed from any thread.
     
     Usage:
         registry = ToolRegistry()
@@ -361,12 +369,61 @@ class ToolRegistry:
         # List all tools
         all_tools = registry.list_tools()
         
+        # Discover tools from a module
+        registry.discover("my_package.tools")
+        
         # Unregister
         registry.unregister("my_tool")
     """
 
+    # Module-level attribute that discover() looks for on functions
+    TOOL_MARKER_ATTR = "_flux_tool_meta"
+
     def __init__(self) -> None:
         self._tools: Dict[str, ToolEntry] = {}
+        self._lock = threading.RLock()
+        self._listeners: List[Callable[[str, str, Optional[ToolEntry]], None]] = []
+
+    # ------------------------------------------------------------------
+    # Event listeners
+    # ------------------------------------------------------------------
+
+    def add_listener(
+        self, callback: Callable[[str, str, Optional[ToolEntry]], None]
+    ) -> None:
+        """Register a listener that is called on registry changes.
+        
+        The callback receives (event_type, tool_name, tool_entry) where
+        event_type is one of "register", "unregister", or "replace".
+        tool_entry is the new ToolEntry for register/replace, or None for
+        unregister.
+        """
+        with self._lock:
+            self._listeners.append(callback)
+
+    def remove_listener(
+        self, callback: Callable[[str, str, Optional[ToolEntry]], None]
+    ) -> None:
+        """Remove a previously added listener."""
+        with self._lock:
+            self._listeners.remove(callback)
+
+    def _notify_listeners(
+        self, event: str, name: str, entry: Optional[ToolEntry]
+    ) -> None:
+        """Fire all registered listeners (called while lock is held)."""
+        for cb in self._listeners:
+            try:
+                cb(event, name, entry)
+            except Exception:
+                logger.debug(
+                    "Listener %r raised an exception on event '%s' for tool '%s'",
+                    cb, event, name, exc_info=True,
+                )
+
+    # ------------------------------------------------------------------
+    # Core CRUD
+    # ------------------------------------------------------------------
 
     def register(
         self,
@@ -374,7 +431,11 @@ class ToolRegistry:
         func: Callable,
         description: str = "",
         timeout: Optional[float] = None,
-    ) -> None:
+        tags: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        replace: bool = False,
+    ) -> ToolEntry:
         """Register a tool function under the given name.
         
         Args:
@@ -382,36 +443,57 @@ class ToolRegistry:
             func: The callable that implements the tool.
             description: Human-readable description of what the tool does.
             timeout: Optional timeout override in seconds for this tool.
+            tags: Optional list of string tags for categorisation / filtering.
+            metadata: Optional dict of arbitrary metadata attached to the tool.
+            replace: If True, silently replace an existing tool with the same
+                     name instead of raising ValueError.
+            
+        Returns:
+            The newly created ToolEntry.
             
         Raises:
-            ValueError: If a tool with the same name is already registered.
+            ValueError: If a tool with the same name is already registered and
+                        replace is False.
         """
-        if name in self._tools:
-            raise ValueError(
-                f"Tool '{name}' is already registered. "
-                f"Use unregister() first if you want to replace it."
+        with self._lock:
+            if name in self._tools and not replace:
+                raise ValueError(
+                    f"Tool '{name}' is already registered. "
+                    f"Use unregister() first or pass replace=True to overwrite."
+                )
+            event = "replace" if name in self._tools else "register"
+            entry = ToolEntry(
+                name=name,
+                func=func,
+                description=description,
+                timeout=timeout,
+                tags=list(tags) if tags else [],
+                metadata=dict(metadata) if metadata else {},
             )
-        self._tools[name] = ToolEntry(
-            name=name,
-            func=func,
-            description=description,
-            timeout=timeout,
-        )
-        logger.debug("Registered tool: %s", name)
+            self._tools[name] = entry
+            logger.debug("Registered tool: %s (event=%s)", name, event)
+            self._notify_listeners(event, name, entry)
+            return entry
 
-    def unregister(self, name: str) -> None:
+    def unregister(self, name: str) -> ToolEntry:
         """Remove a tool from the registry.
         
         Args:
             name: The name of the tool to remove.
             
+        Returns:
+            The removed ToolEntry.
+            
         Raises:
             KeyError: If no tool with that name is registered.
         """
-        if name not in self._tools:
-            raise KeyError(f"Tool '{name}' is not registered.")
-        del self._tools[name]
-        logger.debug("Unregistered tool: %s", name)
+        with self._lock:
+            if name not in self._tools:
+                raise KeyError(f"Tool '{name}' is not registered.")
+            entry = self._tools.pop(name)
+            logger.debug("Unregistered tool: %s", name)
+            self._notify_listeners("unregister", name, None)
+            return entry
 
     def get_tool(self, name: str) -> Optional[ToolEntry]:
         """Look up a tool by name.
@@ -422,15 +504,8 @@ class ToolRegistry:
         Returns:
             The ToolEntry if found, or None if not registered.
         """
-        return self._tools.get(name)
-
-    def list_tools(self) -> List[ToolEntry]:
-        """Return a list of all registered tool entries.
-        
-        Returns:
-            List of ToolEntry objects for all registered tools.
-        """
-        return list(self._tools.values())
+        with self._lock:
+            return self._tools.get(name)
 
     def has_tool(self, name: str) -> bool:
         """Check whether a tool is registered.
@@ -441,13 +516,142 @@ class ToolRegistry:
         Returns:
             True if the tool is registered, False otherwise.
         """
-        return name in self._tools
+        with self._lock:
+            return name in self._tools
+
+    # ------------------------------------------------------------------
+    # Listing / querying
+    # ------------------------------------------------------------------
+
+    def list_tools(
+        self,
+        *,
+        tags: Optional[List[str]] = None,
+        name_pattern: Optional[str] = None,
+    ) -> List[ToolEntry]:
+        """Return a list of all registered tool entries, optionally filtered.
+        
+        Args:
+            tags: If provided, only return tools that have *all* of the
+                  specified tags.
+            name_pattern: If provided, only return tools whose name matches
+                          this regex pattern.
+        
+        Returns:
+            List of ToolEntry objects matching the filters.
+        """
+        with self._lock:
+            entries = list(self._tools.values())
+
+        # Apply filters outside the lock to minimise hold time
+        if tags:
+            required = set(tags)
+            entries = [e for e in entries if required.issubset(set(e.tags))]
+
+        if name_pattern:
+            compiled = re.compile(name_pattern)
+            entries = [e for e in entries if compiled.search(e.name)]
+
+        return entries
+
+    def tool_names(self) -> List[str]:
+        """Return a sorted list of all registered tool names."""
+        with self._lock:
+            return sorted(self._tools.keys())
+
+    # ------------------------------------------------------------------
+    # Discovery
+    # ------------------------------------------------------------------
+
+    def discover(
+        self,
+        module_or_path: str,
+        *,
+        prefix: str = "",
+        replace: bool = False,
+    ) -> List[ToolEntry]:
+        """Auto-discover and register tools from a Python module.
+        
+        Scans the given module (imported by dotted path) for:
+        1. Functions decorated with ``@flux_tool`` (i.e. having the
+           ``_flux_tool_meta`` attribute).
+        2. Functions whose name starts with ``tool_`` — these are registered
+           using the function name (with the ``tool_`` prefix stripped and
+           an optional *prefix* prepended).
+        
+        Args:
+            module_or_path: Dotted module path (e.g. ``"mypackage.tools"``).
+            prefix: Optional prefix to prepend to discovered tool names
+                    (e.g. ``"mypackage."``).
+            replace: If True, silently replace existing tools with the same name.
+        
+        Returns:
+            A list of ToolEntry objects that were registered during discovery.
+            
+        Raises:
+            ImportError: If the module cannot be imported.
+        """
+        mod = importlib.import_module(module_or_path)
+        registered: List[ToolEntry] = []
+
+        for attr_name in dir(mod):
+            obj = getattr(mod, attr_name, None)
+            if obj is None or not callable(obj):
+                continue
+
+            meta = getattr(obj, self.TOOL_MARKER_ATTR, None)
+            if meta is not None:
+                # Decorated with @flux_tool
+                tool_name = prefix + meta.get("name", attr_name)
+                description = meta.get("description", "")
+                timeout = meta.get("timeout", None)
+                tags = meta.get("tags", [])
+                tool_metadata = meta.get("metadata", {})
+            elif attr_name.startswith("tool_"):
+                # Convention-based discovery
+                tool_name = prefix + attr_name[len("tool_"):]
+                description = (inspect.getdoc(obj) or "").split("\n")[0]
+                timeout = None
+                tags = []
+                tool_metadata = {}
+            else:
+                continue
+
+            try:
+                entry = self.register(
+                    tool_name,
+                    obj,
+                    description=description,
+                    timeout=timeout,
+                    tags=tags,
+                    metadata=tool_metadata,
+                    replace=replace,
+                )
+                registered.append(entry)
+                logger.info(
+                    "Discovered and registered tool '%s' from module '%s'",
+                    tool_name, module_or_path,
+                )
+            except ValueError:
+                logger.debug(
+                    "Skipping already-registered tool '%s' during discovery "
+                    "from '%s' (replace=False)",
+                    tool_name, module_or_path,
+                )
+
+        return registered
+
+    # ------------------------------------------------------------------
+    # Decorator
+    # ------------------------------------------------------------------
 
     def tool(
         self,
         name: str,
         description: str = "",
         timeout: Optional[float] = None,
+        tags: Optional[List[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Callable:
         """Decorator to register a function as a tool.
         
@@ -460,24 +664,68 @@ class ToolRegistry:
             name: Unique name for the tool.
             description: Human-readable description.
             timeout: Optional timeout override in seconds.
+            tags: Optional list of tags.
+            metadata: Optional metadata dict.
             
         Returns:
             A decorator that registers the function and returns it unchanged.
         """
         def decorator(func: Callable) -> Callable:
-            self.register(name, func, description=description, timeout=timeout)
+            self.register(
+                name, func,
+                description=description,
+                timeout=timeout,
+                tags=tags,
+                metadata=metadata,
+            )
             return func
         return decorator
 
+    # ------------------------------------------------------------------
+    # Dunder helpers
+    # ------------------------------------------------------------------
+
     def __contains__(self, name: str) -> bool:
-        return name in self._tools
+        with self._lock:
+            return name in self._tools
 
     def __len__(self) -> int:
-        return len(self._tools)
+        with self._lock:
+            return len(self._tools)
 
     def __repr__(self) -> str:
-        tool_names = list(self._tools.keys())
+        with self._lock:
+            tool_names = list(self._tools.keys())
         return f"ToolRegistry(tools={tool_names})"
+
+
+def flux_tool(
+    name: str,
+    description: str = "",
+    timeout: Optional[float] = None,
+    tags: Optional[List[str]] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Callable:
+    """Standalone decorator that marks a function for discovery by ToolRegistry.discover().
+    
+    This does NOT register the function immediately — it only attaches metadata
+    so that ``ToolRegistry.discover()`` can find and register it later.
+    
+    Usage:
+        @flux_tool("my_tool", description="Does X", tags=["io"])
+        def my_tool(**kwargs):
+            ...
+    """
+    def decorator(func: Callable) -> Callable:
+        setattr(func, ToolRegistry.TOOL_MARKER_ATTR, {
+            "name": name,
+            "description": description,
+            "timeout": timeout,
+            "tags": list(tags) if tags else [],
+            "metadata": dict(metadata) if metadata else {},
+        })
+        return func
+    return decorator
 
 
 def _compute_backoff_with_jitter(base_backoff: float, attempt: int, multiplier: float = 2.0, max_jitter_fraction: float = 0.5) -> float:
@@ -588,7 +836,7 @@ class Executor:
             return entry.func
         
         # Fall back to legacy tool_registry if available
-        if self._legacy_tool_registry is not None:
+        if hasattr(self, '_legacy_tool_registry') and self._legacy_tool_registry is not None:
             # Legacy registries might have various interfaces
             # Try common patterns
             if hasattr(self._legacy_tool_registry, 'get_tool'):
