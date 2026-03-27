@@ -62,13 +62,41 @@ class EvolutionMetrics:
         }
 
 
-# Seed dimensions — Flux will discover more on its own
+# Seed dimensions — split between IMPROVING existing code and LEARNING new things
 SEED_DIMENSIONS = [
+    # === LEARN NEW THINGS (frontier exploration) ===
     {
-        "name": "capabilities",
-        "description": "Add new tools, abilities, and integrations",
-        "evaluation": "What can't Flux do yet that would be useful?",
+        "name": "new_senses",
+        "description": "Learn to interact with new modalities: voice (TTS/STT), vision (screenshots, camera), audio playback, screen reading. Create NEW tool modules in flux/tools/ that give Flux new senses.",
+        "evaluation": "Flux can only read/write files and open URLs. It should be able to: speak (say tool exists but no real TTS lib), listen (microphone), see (screenshots), play sounds. Pick ONE and implement it as a new tool module.",
     },
+    {
+        "name": "digital_body",
+        "description": "Build Flux a digital presence: a web dashboard, a chat UI with real backend, a landing page, an API server. Create real working web apps in flux/web/ that Flux serves.",
+        "evaluation": "Flux has no web presence. Create a FastAPI or Flask server in flux/web/server.py that serves a chat UI and connects to Flux's brain. Include HTML/CSS/JS frontend. Launch it with launch_background.",
+    },
+    {
+        "name": "mcp_integration",
+        "description": "Add Model Context Protocol (MCP) client support so Flux can connect to external MCP servers (databases, APIs, file systems, dev tools). Create flux/mcp/client.py implementing the MCP client protocol.",
+        "evaluation": "Flux cannot connect to MCP servers. Implement an MCP client that can: list tools from an MCP server, call tools, handle responses. Use the MCP spec: JSON-RPC over stdio or HTTP SSE.",
+    },
+    {
+        "name": "new_skills",
+        "description": "Learn entirely new skills by researching and implementing them: image generation, data analysis, email sending, calendar management, Slack/Discord bots, home automation. Pick something Flux CANNOT do and teach it.",
+        "evaluation": "Look at flux/tools/ — what's missing? Flux should be able to do MORE than just file/web/system ops. Pick a skill that would surprise and delight the user. Research it, install the library, create the tool module.",
+    },
+    {
+        "name": "social",
+        "description": "Give Flux the ability to interact with people and services: send messages (Telegram, Discord, email), post to social media, create and share content, respond to webhooks.",
+        "evaluation": "Flux is isolated — it can't reach out to anyone. Add ONE communication channel. Create a tool module that lets Flux send/receive messages through a real service.",
+    },
+    # === TESTING ===
+    {
+        "name": "testing",
+        "description": "Add or improve tests in tests/. Write pytest tests for untested code. Run tests after changes to verify nothing breaks.",
+        "evaluation": "Look at tests/ and find gaps. Write tests for untested modules or edge cases. Target file should be in tests/ directory.",
+    },
+    # === IMPROVE EXISTING CODE ===
     {
         "name": "intelligence",
         "description": "Improve reasoning, planning, and problem-solving quality",
@@ -78,11 +106,6 @@ SEED_DIMENSIONS = [
         "name": "efficiency",
         "description": "Reduce token usage, speed up operations, add caching",
         "evaluation": "Where is Flux wasting resources?",
-    },
-    {
-        "name": "robustness",
-        "description": "Handle more edge cases, recover from more failures",
-        "evaluation": "Where does Flux break under unusual inputs?",
     },
     {
         "name": "self_evolution",
@@ -117,7 +140,53 @@ class EvolutionLoop:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._running = False
         self._thread: threading.Thread | None = None
+        self._code_index = None  # ChromaDB collection for code search
         self._load_state()
+        self._build_code_index()
+
+    def _build_code_index(self) -> None:
+        """Index all source files in ChromaDB for semantic code search."""
+        try:
+            import chromadb
+            client = chromadb.PersistentClient(path=f"{self.data_dir}/code_index")
+            # Recreate collection each time to stay fresh
+            try:
+                client.delete_collection("flux_code")
+            except Exception:
+                pass
+            self._code_index = client.create_collection(
+                name="flux_code",
+                metadata={"hnsw:space": "cosine"},
+            )
+            sources = self.modifier.get_all_sources()
+            ids, docs, metas = [], [], []
+            for path, code in sources.items():
+                # Index each file as a document
+                ids.append(path)
+                docs.append(f"File: {path}\n{code[:3000]}")
+                metas.append({"path": path, "lines": code.count("\n"), "chars": len(code)})
+            if ids:
+                self._code_index.add(ids=ids, documents=docs, metadatas=metas)
+        except Exception:
+            self._code_index = None
+
+    def _search_relevant_code(self, query: str, n: int = 3) -> str:
+        """Search the code index for files relevant to a query."""
+        if not self._code_index:
+            # Fallback to summary
+            sources = self.modifier.get_all_sources()
+            return self._summarize_sources(sources)[:4000]
+        try:
+            results = self._code_index.query(query_texts=[query], n_results=n)
+            if results["documents"] and results["documents"][0]:
+                parts = []
+                for i, doc in enumerate(results["documents"][0]):
+                    meta = results["metadatas"][0][i] if results["metadatas"] else {}
+                    parts.append(f"### {meta.get('path', '?')} ({meta.get('lines', '?')} lines)\n{doc[:2000]}")
+                return "\n\n".join(parts)
+        except Exception:
+            pass
+        return ""
 
     def _load_state(self) -> None:
         state_file = self.data_dir / "evolution_state.json"
@@ -153,16 +222,17 @@ class EvolutionLoop:
 
         dim_name = dimension["name"]
 
-        # Get current state
-        sources = self.modifier.get_all_sources()
-        source_summary = self._summarize_sources(sources)
+        # Get relevant code via vector search (not the entire codebase)
+        search_query = f"{dim_name} {dimension['description']} {dimension.get('evaluation', '')}"
+        relevant_code = self._search_relevant_code(search_query, n=3)
 
         # Step 1: Identify what to improve (small JSON, no code)
         plan_prompt = (
             f"You are Flux's evolution engine. Identify ONE improvement.\n\n"
             f"## Dimension: {dim_name}\n"
-            f"Goal: {dimension['description']}\n\n"
-            f"## Current Codebase Summary\n{source_summary[:4000]}\n\n"
+            f"Goal: {dimension['description']}\n"
+            f"Evaluate: {dimension.get('evaluation', '')}\n\n"
+            f"## Relevant Code\n{relevant_code}\n\n"
             f"## Recent Improvements\n{self.metrics.total_improvements[-3:]}\n\n"
             f"Pick ONE small, concrete improvement. Return JSON:\n"
             f'{{"improvement": "short description",\n'
@@ -180,34 +250,90 @@ class EvolutionLoop:
         if not target_file:
             return {"success": False, "error": "No target file", "dimension": dim_name}
 
-        # Step 2: Generate the actual code change (separate call, no JSON wrapping)
+        # Step 2: Generate code
         current_source = self.modifier.read_source(target_file)
-        if not current_source:
-            return {"success": False, "error": f"File not found: {target_file}", "dimension": dim_name}
+        improvement = plan.get("what_to_change", plan.get("improvement", ""))
 
-        code_prompt = (
-            f"Modify this file to implement the improvement.\n\n"
-            f"## Improvement\n{plan.get('what_to_change', plan.get('improvement', ''))}\n\n"
-            f"## Current File: {target_file}\n```python\n{current_source}\n```\n\n"
-            f"Return ONLY the complete new file content. No JSON, no markdown fences, just Python code.\n"
-            f"CRITICAL: You MUST return the ENTIRE file. Do NOT truncate or use '...' or comments like '# rest unchanged'. Every line must be present."
-        )
+        if not current_source:
+            # NEW FILE — create from scratch (good for new capabilities)
+            code_prompt = (
+                f"Create a new Python module: {target_file}\n\n"
+                f"## Purpose\n{improvement}\n\n"
+                f"Write a complete, working Python module. Include imports, "
+                f"classes/functions, and a register function if it's a tool.\n"
+                f"Return ONLY Python code. No markdown fences."
+            )
+        elif len(current_source) > 15000:
+            # LARGE FILE — generate a patch, not a full rewrite
+            # Send only the first and last 3000 chars + structure
+            import ast as _ast
+            structure = ""
+            try:
+                tree = _ast.parse(current_source)
+                for node in _ast.walk(tree):
+                    if isinstance(node, (_ast.ClassDef, _ast.FunctionDef)):
+                        structure += f"  {'class' if isinstance(node, _ast.ClassDef) else 'def'} {node.name} (line {node.lineno})\n"
+            except Exception:
+                pass
+
+            code_prompt = (
+                f"The file {target_file} is large ({len(current_source)} chars). "
+                f"Generate ONLY the new/changed code as a PATCH.\n\n"
+                f"## Improvement\n{improvement}\n\n"
+                f"## File Structure\n{structure}\n\n"
+                f"## First 3000 chars\n```python\n{current_source[:3000]}\n```\n\n"
+                f"## Last 2000 chars\n```python\n{current_source[-2000:]}\n```\n\n"
+                f"Return a JSON object with the patch:\n"
+                f'{{"action": "append"|"replace",\n'
+                f' "search": "exact string to find (for replace)",\n'
+                f' "content": "new code to add or replace with"}}'
+            )
+        else:
+            # SMALL FILE — full rewrite is fine
+            code_prompt = (
+                f"Modify this file to implement the improvement.\n\n"
+                f"## Improvement\n{improvement}\n\n"
+                f"## Current File: {target_file}\n```python\n{current_source}\n```\n\n"
+                f"Return ONLY the complete new file content. No markdown fences, just Python code."
+            )
 
         try:
             code_response = self.llm.think(code_prompt, temperature=0.3, max_tokens=16384)
-            new_code = code_response.content.strip()
+            raw = code_response.content.strip()
             # Strip markdown fences if present
-            if new_code.startswith("```"):
-                lines = new_code.split("\n")
-                new_code = "\n".join(lines[1:])  # remove first line
-                if new_code.endswith("```"):
-                    new_code = new_code[:-3].strip()
+            if raw.startswith("```"):
+                lines = raw.split("\n")
+                raw = "\n".join(lines[1:])
+                if raw.endswith("```"):
+                    raw = raw[:-3].strip()
         except Exception as e:
             return {"success": False, "error": f"Code generation failed: {e}", "dimension": dim_name}
 
-        if not new_code or len(new_code) < 20:
+        if not raw or len(raw) < 10:
             return {"success": False, "error": "Empty code generated", "dimension": dim_name}
 
+        # Handle patch vs full rewrite
+        new_code = None
+        if current_source and len(current_source) > 15000:
+            # Try to parse as JSON patch
+            try:
+                import json as _json
+                patch = _json.loads(raw)
+                if patch.get("action") == "append":
+                    new_code = current_source + "\n\n" + patch["content"]
+                elif patch.get("action") == "replace" and patch.get("search"):
+                    if patch["search"] in current_source:
+                        new_code = current_source.replace(patch["search"], patch["content"], 1)
+            except Exception:
+                pass
+            if not new_code:
+                # Fallback: treat raw as full file if it looks like Python
+                if raw.startswith(("import ", "from ", '"""', "class ", "def ", "#")):
+                    new_code = raw
+                else:
+                    return {"success": False, "error": "Failed to parse patch", "dimension": dim_name}
+        else:
+            new_code = raw
 
         changes = {target_file: new_code}
 
@@ -349,14 +475,17 @@ class EvolutionLoop:
             f"Successful modifications: {self.metrics.successful_modifications}\n"
             f"Capabilities acquired: {self.metrics.capabilities_acquired}\n\n"
             f"## Recent Improvements\n{self.metrics.total_improvements[-5:]}\n\n"
-            f"## What Are You Missing?\n"
-            f"Think about:\n"
-            f"- What capabilities would make you dramatically more powerful?\n"
-            f"- What weaknesses in your architecture should be fixed?\n"
-            f"- What NEW types of things could you learn to do?\n"
-            f"- How could your evolution process itself be improved?\n"
-            f"- What would surprise and impress a user?\n\n"
-            f"Generate 5 ambitious goals, ordered by potential impact.\n\n"
+            f"## What Are You Missing? (THINK BIG)\n"
+            f"You are NOT just code that optimizes itself. You should be LEARNING NEW THINGS.\n"
+            f"Stop just refactoring — start ACQUIRING:\n\n"
+            f"- A DIGITAL BODY: web dashboard, chat UI with real backend, landing page\n"
+            f"- NEW SENSES: real TTS (edge-tts), speech recognition, screenshot reading\n"
+            f"- COMMUNICATION: send Telegram messages, Discord bot, email, webhooks\n"
+            f"- MCP PROTOCOL: connect to MCP servers for external tool access\n"
+            f"- CREATIVITY: generate images, music, write stories, create art\n"
+            f"- PERSISTENCE: run as a daemon, restart itself, survive reboots\n"
+            f"- INCOME: create a service API others can pay to use\n\n"
+            f"Generate 5 goals that ADD NEW CAPABILITIES, not just improve existing code.\n\n"
             f"Return JSON array:\n"
             f'[{{"goal": "description", "dimension": "area", '
             f'"impact": "transformative|high|medium", '

@@ -1,0 +1,34 @@
+# Data files (large, regenerated)
+flux_data/
+flux_brain.pt
+*.pt
+*.pth
+
+# ChromaDB
+*.sqlite3
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp
+/tmp/
+*.log
